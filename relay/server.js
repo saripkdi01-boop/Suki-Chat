@@ -660,6 +660,9 @@ async function handleChatAll(ws, msg) {
   }
   const requestId = String(msg.messageId || `a-${Date.now()}`);
   const reqKey = requestId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'req';
+  // Simpan pesan owner ke riwayat permanen (seperti handleChat) — tanpa
+  // ini, riwayat relay kehilangan konteks "Semua agen" menjawab apa.
+  storeChat({ messageId: `chatall-${reqKey}-user`, agentId: '', role: 'user', senderName: 'Owner', text, time: Date.now() });
   let answered = 0;
   let failed = 0;
   let index = 0;
