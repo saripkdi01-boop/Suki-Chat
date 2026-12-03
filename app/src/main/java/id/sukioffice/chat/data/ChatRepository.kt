@@ -35,9 +35,9 @@ class ChatRepository(
     private val pendingRelay =
         java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
-    // ID pesan broadcast (obrolan otomatis / SOP / Mode Otomatis) yang sudah
-    // ditampilkan — supaya tiap pesan otomatis tampil tepat satu kali.
-    private val seenBroadcastIds =
+    // ID semua agent_message yang sudah ditampilkan (balasan owner maupun
+    // broadcast otomatis) — supaya tiap pesan tampil tepat satu kali.
+    private val seenMessageIds =
         java.util.Collections.synchronizedSet(LinkedHashSet<String>())
 
     init {
@@ -54,12 +54,14 @@ class ChatRepository(
                     "agent_message" -> {
                         if (msg.text.isNotBlank()) {
                             val name = AgentRegistry.agents.find { it.id == msg.agentId }?.name.orEmpty()
-                            // Balasan ke pesan pemilik (ada di pendingRelay) atau
-                            // broadcast otomatis dari relay — tampilkan sekali saja.
-                            val ownReply = pendingRelay.remove(msg.messageId)
-                            val firstBroadcast = !ownReply && seenBroadcastIds.add(msg.messageId)
-                            if (ownReply || firstBroadcast) {
-                                if (seenBroadcastIds.size > 500) seenBroadcastIds.clear()
+                            // Satu set dedup untuk SEMUA agent_message (balasan ke
+                            // pesan owner maupun broadcast otomatis/SOP/Mode Otomatis):
+                            // tiap messageId tampil tepat satu kali. pendingRelay
+                            // tetap dilepas supaya timeout 60 detik tidak ikut
+                            // mengirim pesan "tidak menjawab".
+                            if (seenMessageIds.add(msg.messageId)) {
+                                pendingRelay.remove(msg.messageId)
+                                if (seenMessageIds.size > 500) seenMessageIds.clear()
                                 append(ChatMessage("assistant", msg.text, System.currentTimeMillis(), name))
                             }
                         }
