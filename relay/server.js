@@ -348,6 +348,61 @@ async function handleChat(ws, msg) {
   }
 }
 
+// ---------------------------------------------------------------- Chat semua agen (v2.3)
+// Mode "Semua agen" dari aplikasi: pemilik mengirim satu pesan, SEMUA 19
+// agen menjawab, masing-masing satu balasan singkat (maks 500 karakter).
+// Tiap balasan di-broadcast SEGERA setelah kembali (progresif) sebagai
+// agent_message dengan messageId "chatall-<req>-<agentId>" dan replyTo =
+// messageId permintaan (supaya aplikasi tahu balasan ini menjawab
+// permintaan itu). Satu agen gagal = lewati + warning log. Dijalankan
+// dengan konkurensi terbatas (5 panggilan otak sekaligus) supaya tidak
+// membanjiri Jerouter, dan tidak memblokir chat lain maupun loop obrolan
+// otomatis (handler WS tidak menunggu fungsi ini selesai).
+// TIDAK menulis ke papan (bukan lapor_aktivitas) supaya papan tidak
+// dibanjiri 19 laporan per pesan. Bila tidak ada satu pun agen yang
+// menjawab, kirim {type:'error', messageId: <permintaan>} ke peminta.
+async function handleChatAll(ws, msg) {
+  const text = String(msg.text || '').trim();
+  if (!text) {
+    send(ws, { type: 'error', message: 'Pesan chat kosong.' });
+    return;
+  }
+  const requestId = String(msg.messageId || `a-${Date.now()}`);
+  const reqKey = requestId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'req';
+  let answered = 0;
+  let failed = 0;
+  let index = 0;
+  async function worker() {
+    while (index < AGENTS.length) {
+      const agent = AGENTS[index++];
+      try {
+        const reply = await askBrain(
+          agent,
+          `Semua agen diminta menjawab pesan pemilik: "${text}". Jawab dengan SATU balasan singkat (1-2 kalimat) sebagai ${agent.name}.`
+        );
+        const line = String(reply || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+        if (!line) { failed += 1; continue; }
+        answered += 1;
+        broadcast({
+          type: 'agent_message',
+          agentId: agent.id,
+          text: line,
+          messageId: `chatall-${reqKey}-${agent.id}`,
+          replyTo: requestId,
+        });
+      } catch (err) {
+        failed += 1;
+        console.warn(`[relay] chat_all: otak ${agent.id} gagal: ${err.message}`);
+      }
+    }
+  }
+  await Promise.all([worker(), worker(), worker(), worker(), worker()]);
+  if (answered === 0) {
+    send(ws, { type: 'error', message: 'Tidak ada agen yang menjawab.', messageId: requestId });
+  }
+  console.log(`[relay] chat_all selesai: ${answered} menjawab, ${failed} gagal (permintaan ${requestId})`);
+}
+
 async function handleHandoff(ws, msg) {
   const target = AGENT_BY_ID.get(msg.to);
   if (!target) {
@@ -418,6 +473,9 @@ wss.on('connection', (ws) => {
         break;
       case 'chat':
         handleChat(ws, msg).catch((e) => console.warn(`[relay] chat error: ${e.message}`));
+        break;
+      case 'chat_all':
+        handleChatAll(ws, msg).catch((e) => console.warn(`[relay] chat_all error: ${e.message}`));
         break;
       case 'handoff':
         handleHandoff(ws, msg).catch((e) => console.warn(`[relay] handoff error: ${e.message}`));
