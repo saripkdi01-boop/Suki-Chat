@@ -1,5 +1,11 @@
 package id.sukioffice.chat.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.media.MediaPlayer
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,7 +25,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -33,10 +46,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -46,12 +61,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import id.sukioffice.chat.AppContainer
 import id.sukioffice.chat.data.AgentRegistry
 import id.sukioffice.chat.data.ChatMessage
+import id.sukioffice.chat.data.TtsHelper
+import id.sukioffice.chat.data.VoiceHelper
 import id.sukioffice.chat.ui.components.AutoModeBanner
 import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -67,10 +88,135 @@ fun ChatScreen(container: AppContainer) {
     var selectedAgentId by remember { mutableStateOf("mario") }
     val selectedAgent = AgentRegistry.agents.find { it.id == selectedAgentId }
         ?: AgentRegistry.agents.first { it.id == "mario" }
+    var autoChatEnabled by remember { mutableStateOf(true) }
+    var listening by remember { mutableStateOf(false) }
+    var recording by remember { mutableStateOf(false) }
+    var ttsEnabled by remember { mutableStateOf(false) }
+    var spokenUpTo by remember { mutableStateOf(-1) }
+    var pendingVoiceText by remember { mutableStateOf("") }
+    var pendingVoiceAction by remember { mutableStateOf<String?>(null) }
+
+    val context = LocalContext.current
+    val voiceHelper = remember { VoiceHelper(context.applicationContext) }
+    val ttsHelper = remember { TtsHelper(context.applicationContext) }
+
+    fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    fun sendVoiceText(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty() || sending) return
+        sending = true
+        scope.launch {
+            try {
+                container.chatRepository.send(clean, selectedAgentId)
+            } finally {
+                sending = false
+            }
+        }
+    }
+
+    fun startSttListening() {
+        if (voiceHelper.isRecording) {
+            Toast.makeText(context, "Berhenti merekam dulu.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!voiceHelper.isSttAvailable()) {
+            Toast.makeText(context, "Pengenalan suara tidak tersedia di perangkat ini.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        voiceHelper.onPartial = { partial -> input = partial }
+        voiceHelper.onFinal = { finalText ->
+            input = ""
+            sendVoiceText(finalText)
+        }
+        voiceHelper.onSttError = { message ->
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+        voiceHelper.onStopped = { listening = false }
+        voiceHelper.startListening()
+        listening = true
+    }
+
+    fun stopSttListening() {
+        voiceHelper.stopListening()
+    }
+
+    fun startVoiceRecording() {
+        if (voiceHelper.isListening) voiceHelper.stopListening()
+        val path = voiceHelper.startRecording()
+        if (path == null) {
+            Toast.makeText(context, "Gagal merekam suara.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        pendingVoiceText = ""
+        voiceHelper.onPartial = { }
+        voiceHelper.onFinal = { finalText -> pendingVoiceText = finalText }
+        voiceHelper.onSttError = { }
+        voiceHelper.onStopped = { }
+        voiceHelper.startListening()
+        recording = true
+    }
+
+    fun stopVoiceRecording() {
+        voiceHelper.stopListening()
+        val path = voiceHelper.stopRecording()
+        recording = false
+        if (path != null) {
+            container.chatRepository.addVoiceMessage(path)
+            val text = pendingVoiceText.trim()
+            pendingVoiceText = ""
+            if (text.isNotEmpty()) sendVoiceText(text)
+        } else {
+            Toast.makeText(context, "Rekaman terlalu pendek atau gagal.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            when (pendingVoiceAction) {
+                "stt" -> startSttListening()
+                "record" -> startVoiceRecording()
+            }
+        } else {
+            Toast.makeText(context, "Izin mikrofon dibutuhkan untuk suara.", Toast.LENGTH_SHORT).show()
+        }
+        pendingVoiceAction = null
+    }
+
+    fun requestMicOrRun(action: String) {
+        if (hasMicPermission()) {
+            if (action == "stt") startSttListening() else startVoiceRecording()
+        } else {
+            pendingVoiceAction = action
+            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
+        }
+        // TTS: bacakan balasan agen yang baru masuk, bila speaker hidup.
+        if (spokenUpTo == -1) {
+            spokenUpTo = messages.size
+        } else {
+            if (ttsEnabled && messages.size > spokenUpTo) {
+                messages.subList(spokenUpTo, messages.size)
+                    .filter { it.role == "assistant" && it.text.isNotBlank() }
+                    .forEach { ttsHelper.speak(it.text) }
+            }
+            spokenUpTo = messages.size
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            voiceHelper.destroy()
+            ttsHelper.shutdown()
         }
     }
 
@@ -88,6 +234,15 @@ fun ChatScreen(container: AppContainer) {
                     }
                 },
                 actions = {
+                    IconButton(onClick = {
+                        ttsEnabled = !ttsEnabled
+                        if (!ttsEnabled) ttsHelper.stop()
+                    }) {
+                        Icon(
+                            imageVector = if (ttsEnabled) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff,
+                            contentDescription = if (ttsEnabled) "Matikan suara balasan" else "Bacakan balasan"
+                        )
+                    }
                     IconButton(onClick = { container.chatRepository.clearHistory() }) {
                         Icon(
                             imageVector = Icons.Filled.Delete,
@@ -141,6 +296,25 @@ fun ChatScreen(container: AppContainer) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
+            // Obrolan otomatis: agen-agen ngobrol sendiri di layar ini lewat
+            // relay; matikan bila hanya mau chat satu-satu.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Obrolan otomatis", style = MaterialTheme.typography.bodyMedium)
+                Switch(
+                    checked = autoChatEnabled,
+                    onCheckedChange = { checked ->
+                        autoChatEnabled = checked
+                        scope.launch { container.chatRepository.setAutoChat(checked) }
+                    }
+                )
+            }
+
             // Pemilih agen: ketuk nama agen, pesan berikutnya dijawab agen itu.
             Row(
                 modifier = Modifier
@@ -169,7 +343,12 @@ fun ChatScreen(container: AppContainer) {
                     value = input,
                     onValueChange = { input = it },
                     modifier = Modifier.weight(1f),
-                    placeholder = { Text("Tulis perintah untuk ${selectedAgent.name}...") },
+                    placeholder = {
+                        Text(
+                            if (listening) "Mendengarkan..."
+                            else "Tulis perintah untuk ${selectedAgent.name}..."
+                        )
+                    },
                     maxLines = 4,
                     shape = RoundedCornerShape(24.dp),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -177,6 +356,30 @@ fun ChatScreen(container: AppContainer) {
                         unfocusedBorderColor = MaterialTheme.colorScheme.outline
                     )
                 )
+                IconButton(
+                    onClick = {
+                        if (!recording) {
+                            if (listening) stopSttListening() else requestMicOrRun("stt")
+                        }
+                    }
+                ) {
+                    Icon(
+                        imageVector = if (listening) Icons.Filled.MicOff else Icons.Filled.Mic,
+                        contentDescription = if (listening) "Berhenti mendengarkan" else "Bicara (ubah jadi teks)"
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        if (!listening) {
+                            if (recording) stopVoiceRecording() else requestMicOrRun("record")
+                        }
+                    }
+                ) {
+                    Icon(
+                        imageVector = if (recording) Icons.Filled.Stop else Icons.Filled.FiberManualRecord,
+                        contentDescription = if (recording) "Berhenti merekam" else "Rekam pesan suara"
+                    )
+                }
                 FilledIconButton(
                     onClick = {
                         val text = input.trim()
@@ -253,15 +456,26 @@ private fun MessageBubble(message: ChatMessage) {
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                 }
-                Text(
-                    text = message.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (isUser) {
-                        MaterialTheme.colorScheme.onPrimary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
+                if (message.audioPath.isNotBlank()) {
+                    VoiceBubbleRow(
+                        message.audioPath,
+                        contentColor = if (isUser) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                } else {
+                    Text(
+                        text = message.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (isUser) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = formatTime(message.time),
@@ -275,6 +489,67 @@ private fun MessageBubble(message: ChatMessage) {
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun VoiceBubbleRow(audioPath: String, contentColor: Color) {
+    val context = LocalContext.current
+    var playing by remember { mutableStateOf(false) }
+    var player by remember { mutableStateOf<MediaPlayer?>(null) }
+
+    DisposableEffect(player) {
+        onDispose {
+            try {
+                player?.release()
+            } catch (e: Exception) {
+                // Abaikan.
+            }
+        }
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = {
+            if (playing) {
+                player = null
+                playing = false
+            } else {
+                val file = File(audioPath)
+                if (file.exists()) {
+                    try {
+                        val mp = MediaPlayer().apply {
+                            setDataSource(audioPath)
+                            setOnCompletionListener {
+                                playing = false
+                                player = null
+                            }
+                            setOnErrorListener { _, _, _ ->
+                                playing = false
+                                player = null
+                                true
+                            }
+                            prepare()
+                            start()
+                        }
+                        player = mp
+                        playing = true
+                    } catch (e: Exception) {
+                        Toast.makeText(context, "Tidak bisa memutar pesan suara.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }) {
+            Icon(
+                imageVector = if (playing) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                contentDescription = if (playing) "Berhenti" else "Putar pesan suara",
+                tint = contentColor
+            )
+        }
+        Text(
+            text = if (playing) "Memutar..." else "Pesan suara",
+            style = MaterialTheme.typography.bodyMedium,
+            color = contentColor
+        )
     }
 }
 
