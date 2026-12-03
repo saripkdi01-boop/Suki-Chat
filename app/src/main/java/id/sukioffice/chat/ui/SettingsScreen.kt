@@ -120,6 +120,9 @@ fun SettingsScreen(
         }
 
         Spacer(Modifier.height(8.dp))
+        RelaySettingsSection(container)
+
+        Spacer(Modifier.height(8.dp))
         Text("Bubble mengambang", style = MaterialTheme.typography.titleMedium)
 
         Button(
