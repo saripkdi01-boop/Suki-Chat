@@ -15,6 +15,8 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 const WebSocket = require('ws');
+const relayDb = require('./db');
+const backup = require('./backup');
 
 // ---------------------------------------------------------------- konfigurasi
 const PORT = Number(process.env.PORT || 8787);
@@ -155,14 +157,23 @@ async function fetchFeed() {
     const res = await fetch(MCP_FEED_URL, { signal: AbortSignal.timeout(15000) });
     if (!res.ok) {
       console.warn(`[relay] feed HTTP ${res.status}`);
-      return [];
+      return relayDb.getTasks();
     }
-    return parseFeed(await res.text());
+    const items = parseFeed(await res.text());
+    // Cermin tugas ke database (dibatasi 5 menit sekali) — dipakai sebagai
+    // cadangan kalau feed MCP gagal diambil.
+    if (Date.now() - lastTaskSync > 300000) {
+      lastTaskSync = Date.now();
+      relayDb.syncTasks(items);
+    }
+    return items;
   } catch (err) {
     console.warn(`[relay] gagal ambil feed: ${err.message}`);
-    return [];
+    return relayDb.getTasks();
   }
 }
+
+let lastTaskSync = 0;
 
 // Tugas agen itu yang masih backlog/proses, dari feed (maks 5 baris).
 // Cocok berdasarkan agentId feed (sudah dipetakan ke id aplikasi), atau
@@ -200,22 +211,41 @@ function systemPrompt(agent, feed) {
 }
 
 // Mode produksi: POST OpenAI-compatible ke Jerouter.
-async function askBrainDirect(system, userText) {
+// Kalau onChunk diberikan, jawaban di-stream (SSE): tiap potongan teks
+// diteruskan ke onChunk selagi model mengetik, supaya aplikasi tidak
+// menunggu balasan penuh. Kalau streaming tidak didukung / tidak ada
+// potongan yang datang, jatuh kembali ke panggilan biasa (non-stream).
+async function askBrainDirect(system, userText, onChunk) {
   if (!JEROUTER_API_KEY) throw new Error('JEROUTER_API_KEY belum diatur');
+  const requestPayload = {
+    model: JEROUTER_MODEL,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'user', content: userText },
+    ],
+    max_tokens: 800,
+  };
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${JEROUTER_API_KEY}`,
+  };
+  if (typeof onChunk === 'function') {
+    try {
+      const streamed = await askBrainStream(
+        JSON.stringify({ ...requestPayload, stream: true }),
+        headers,
+        onChunk
+      );
+      if (streamed) return streamed;
+      console.warn('[relay] streaming kosong — jatuh ke non-stream');
+    } catch (err) {
+      console.warn(`[relay] streaming gagal (${err.message}) — jatuh ke non-stream`);
+    }
+  }
   const res = await fetch(`${JEROUTER_BASE_URL}/v1/chat/completions`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${JEROUTER_API_KEY}`,
-    },
-    body: JSON.stringify({
-      model: JEROUTER_MODEL,
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: userText },
-      ],
-      max_tokens: 800,
-    }),
+    headers,
+    body: JSON.stringify({ ...requestPayload, stream: false }),
     signal: AbortSignal.timeout(120000),
   });
   const payload = await res.text();
@@ -224,6 +254,59 @@ async function askBrainDirect(system, userText) {
   const text = data?.choices?.[0]?.message?.content;
   if (typeof text !== 'string' || !text.trim()) throw new Error('Jerouter mengembalikan balasan kosong');
   return text.trim();
+}
+
+// Baca SSE (data: {...} / data: [DONE]) dari respons streaming Jerouter.
+// Mengembalikan teks penuh, atau null bila tidak ada potongan yang datang.
+async function askBrainStream(body, headers, onChunk) {
+  const res = await fetch(`${JEROUTER_BASE_URL}/v1/chat/completions`, {
+    method: 'POST',
+    headers,
+    body,
+    signal: AbortSignal.timeout(120000),
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`stream HTTP ${res.status}`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let full = '';
+  let gotChunk = false;
+  let finished = false;
+  while (!finished) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let cut;
+    while ((cut = buffer.indexOf('\n')) !== -1) {
+      const line = buffer.slice(0, cut).trim();
+      buffer = buffer.slice(cut + 1);
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (data === '[DONE]') {
+        finished = true;
+        break;
+      }
+      let delta = '';
+      try {
+        delta = JSON.parse(data)?.choices?.[0]?.delta?.content || '';
+      } catch {
+        continue;
+      }
+      if (delta) {
+        gotChunk = true;
+        full += delta;
+        try {
+          onChunk(delta);
+        } catch {
+          // Abaikan — chunk berikutnya tetap dikirim.
+        }
+      }
+    }
+  }
+  if (!gotChunk || !full.trim()) return null;
+  return full.trim();
 }
 
 // Mode uji lokal di VM: lewat client.py konektor Jerouter. Key tetap di dalam
@@ -255,13 +338,13 @@ function askBrainLocalClient(model, combinedPrompt) {
   });
 }
 
-async function askBrain(agent, userText) {
+async function askBrain(agent, userText, onChunk) {
   const feed = await fetchFeed();
   const system = systemPrompt(agent, feed);
   if (BRAIN_MODE === 'local-client') {
     return askBrainLocalClient(JEROUTER_MODEL, `${system}\n\nPengguna: ${userText}`);
   }
-  return askBrainDirect(system, userText);
+  return askBrainDirect(system, userText, onChunk);
 }
 
 // ---------------------------------------------------------------- tulis-balik
@@ -321,6 +404,7 @@ async function maybeFollowSop(ws, fromAgent, replyText, messageId) {
   try {
     const followUp = await askBrain(next, chain.task);
     send(ws, agentMessage(next.id, followUp, `${messageId}-sop`));
+    storeChat({ messageId: `${messageId}-sop`, agentId: next.id, role: 'assistant', senderName: next.name, text: followUp, time: Date.now() });
     reportActivity(next.id, `Tindak lanjut SOP dari ${fromAgent.id}: ${followUp}`).catch(() => {});
   } catch (err) {
     console.warn(`[relay] SOP ${fromAgent.id} -> ${next.id} gagal: ${err.message}`);
@@ -392,11 +476,90 @@ async function maybeCollaborate(ws, fromAgent, replyText, problemText, messageId
       `kalau masih butuh keahlian lain, sebutkan dengan jelas keahlian/agen apa yang dibutuhkan.`;
     const followUp = await askBrain(helper, brief);
     send(ws, agentMessage(helper.id, followUp, `${messageId}-gotong-${step + 1}`));
+    storeChat({ messageId: `${messageId}-gotong-${step + 1}`, agentId: helper.id, role: 'assistant', senderName: helper.name, text: followUp, time: Date.now() });
     reportActivity(helper.id, `Gotong royong membantu ${fromAgent.id}: ${followUp}`).catch(() => {});
     // Rangkaiannya berlanjut kalau helper pun mentok, sampai ada solusi.
     await maybeCollaborate(ws, helper, followUp, problemText, messageId, alreadyInvolved, step + 1);
   } catch (err) {
     console.warn(`[relay] gotong royong ${fromAgent.id} -> ${helper.id} gagal: ${err.message}`);
+  }
+}
+
+// ---------------------------------------------------------------- Bounty make.fun
+// Alur kolaborasi bounty: kalau pemilik memberi tugas bounty ke Iqraa
+// (pesan mengandung "bounty" atau "make.fun"), Iqraa TIDAK kerja sendiri.
+// Panel peninjau — strategi, audit, analisa, dan review kode — memberi
+// saran dari sudut jobdesk masing-masing SECARA PARALEL, lalu Iqraa
+// menyerap semuanya dan memfinalkan hasil terbaik sebagai rencana commit.
+// Panel dipilih BERDASARKAN ROLE dari agents.json (bukan ID hardcode),
+// supaya registry bisa bertambah jadi ratusan agen tanpa ubah kode.
+// Hanya Suki yang mengklaim hadiah dan memegang dompet (aturan lama).
+const BOUNTY_RE = /bounty|make\.fun/i;
+const BOUNTY_PANEL_ROLES = [
+  { re: /strategi/i, label: 'strategi' },
+  { re: /audit/i, label: 'audit' },
+  { re: /analis|analyst/i, label: 'analisa' },
+  { re: /program/i, label: 'review kode' },
+];
+
+function pickBountyPanel() {
+  const panel = [];
+  for (const slot of BOUNTY_PANEL_ROLES) {
+    // Bila banyak agen berbagi satu role (registry bisa jadi ratusan),
+    // utamakan yang rolenya DIAWALI kata kunci itu (paling spesifik),
+    // lalu yang pertama di urutan registry.
+    const candidates = AGENTS.filter(
+      (a) => a.id !== 'iqraa' && slot.re.test(a.role || '') &&
+        !panel.some((p) => p.id === a.id)
+    );
+    candidates.sort((a, b) => {
+      const prefixRe = new RegExp(`^(?:${slot.re.source})`, 'i');
+      const aStarts = prefixRe.test(a.role || '');
+      const bStarts = prefixRe.test(b.role || '');
+      return (aStarts ? 0 : 1) - (bStarts ? 0 : 1);
+    });
+    if (candidates[0]) panel.push({ agent: candidates[0], label: slot.label });
+  }
+  return panel;
+}
+
+async function maybeBountyPanel(ws, agent, replyText, problemText, messageId) {
+  if (agent.id !== 'iqraa') return;
+  if (!BOUNTY_RE.test(problemText)) return;
+  const panel = pickBountyPanel();
+  if (panel.length === 0) return;
+  console.log(`[relay] Bounty: panel ${panel.map((p) => p.agent.id).join(', ')} membantu Iqraa`);
+  const inputs = [];
+  await Promise.all(panel.map(async ({ agent: helper, label }) => {
+    try {
+      const brief = `Bounty make.fun — tugas: "${problemText}". ` +
+        `Jawaban awal Iqraa: "${replyText}". ` +
+        `Beri ${label} dari sudut jobdesk kamu (${helper.role}): saran konkret, ` +
+        `risiko yang kamu lihat, dan 2-3 poin perbaikan. Singkat dan langsung ke isi.`;
+      const followUp = await askBrain(helper, brief);
+      inputs.push({ name: helper.name, label, text: followUp });
+      send(ws, agentMessage(helper.id, followUp, `${messageId}-bounty-${helper.id}`));
+      storeChat({ messageId: `${messageId}-bounty-${helper.id}`, agentId: helper.id, role: 'assistant', senderName: helper.name, text: followUp, time: Date.now() });
+      reportActivity(helper.id, `Bounty: ${label} untuk Iqraa — ${followUp}`).catch(() => {});
+    } catch (err) {
+      console.warn(`[relay] bounty ${helper.id} gagal: ${err.message}`);
+    }
+  }));
+  if (inputs.length === 0) return;
+  try {
+    const synthesis = await askBrain(
+      agent,
+      `Bounty make.fun — tugas: "${problemText}".\n\n` +
+      `Masukan tim (saran + audit + analisa):\n${inputs.map((s) => `- ${s.name} (${s.label}): ${s.text}`).join('\n')}\n\n` +
+      `Serap masukan di atas dan buat HASIL AKHIR terbaik sebagai rencana commit ke make.fun: ` +
+      `apa yang diubah/dibuat, file apa saja, dan urutan langkahnya. ` +
+      `Ingat: hanya Suki yang mengklaim hadiah dan memegang dompet.`
+    );
+    send(ws, agentMessage(agent.id, synthesis, `${messageId}-bounty-final`));
+    storeChat({ messageId: `${messageId}-bounty-final`, agentId: agent.id, role: 'assistant', senderName: agent.name, text: synthesis, time: Date.now() });
+    reportActivity(agent.id, `Bounty: final setelah masukan tim — ${synthesis}`).catch(() => {});
+  } catch (err) {
+    console.warn(`[relay] bounty final Iqraa gagal: ${err.message}`);
   }
 }
 
@@ -427,6 +590,22 @@ function agentMessage(agentId, text, messageId, extra) {
   return msg;
 }
 
+// Simpan pesan ke database permanen (no-op bila database mati). Dipanggil
+// untuk pesan owner + tiap balasan agen yang lewat relay.
+function storeChat({ messageId, agentId, role, senderName, text, time }) {
+  if (!relayDb.isEnabled()) return;
+  const msg = agentMessage(agentId || '', text || '', messageId || '');
+  relayDb.saveChat({
+    messageId: messageId || `m-${Date.now()}`,
+    agentId: agentId || '',
+    role: role || 'assistant',
+    senderName: senderName || '',
+    text: text || '',
+    imageUrl: msg.imageUrl || '',
+    time: time || Date.now(),
+  });
+}
+
 async function handleChat(ws, msg) {
   const agent = AGENT_BY_ID.get(msg.agentId);
   if (!agent) {
@@ -440,12 +619,20 @@ async function handleChat(ws, msg) {
   }
   const messageId = String(msg.messageId || `m-${Date.now()}`);
   send(ws, { type: 'agent_typing', agentId: agent.id });
+  storeChat({ messageId: `${messageId}-user`, agentId: agent.id, role: 'user', senderName: 'Owner', text, time: Date.now() });
   try {
-    const reply = await askBrain(agent, text);
+    // Streaming: potongan jawaban diteruskan ke aplikasi selagi model
+    // mengetik (agent_message_chunk), balasan penuh tetap dikirim akhir
+    // sebagai agent_message.
+    const reply = await askBrain(agent, text, (chunk) => {
+      send(ws, { type: 'agent_message_chunk', agentId: agent.id, messageId, chunk });
+    });
     send(ws, agentMessage(agent.id, reply, messageId));
+    storeChat({ messageId, agentId: agent.id, role: 'assistant', senderName: agent.name, text: reply, time: Date.now() });
     reportActivity(agent.id, `Menjawab chat: ${reply}`).catch(() => {});
     await maybeFollowSop(ws, agent, reply, messageId);
     await maybeCollaborate(ws, agent, reply, text, messageId);
+    await maybeBountyPanel(ws, agent, reply, text, messageId);
   } catch (err) {
     console.warn(`[relay] otak ${agent.id} gagal: ${err.message}`);
     send(ws, { type: 'error', message: `Gagal menghubungi otak ${agent.name}: ${err.message}` });
@@ -488,6 +675,7 @@ async function handleChatAll(ws, msg) {
         if (!line) { failed += 1; continue; }
         answered += 1;
         broadcast(agentMessage(agent.id, line, `chatall-${reqKey}-${agent.id}`, { replyTo: requestId }));
+        storeChat({ messageId: `chatall-${reqKey}-${agent.id}`, agentId: agent.id, role: 'assistant', senderName: agent.name, text: line, time: Date.now() });
       } catch (err) {
         failed += 1;
         console.warn(`[relay] chat_all: otak ${agent.id} gagal: ${err.message}`);
@@ -518,8 +706,11 @@ async function handleHandoff(ws, msg) {
   const brief = `Handoff dari ${from ? from.name : msg.from || 'agen lain'}: ${task}${context ? `\nKonteks: ${context}` : ''}`;
   send(ws, { type: 'agent_typing', agentId: target.id });
   try {
-    const reply = await askBrain(target, brief);
+    const reply = await askBrain(target, brief, (chunk) => {
+      send(ws, { type: 'agent_message_chunk', agentId: target.id, messageId, chunk });
+    });
     send(ws, agentMessage(target.id, reply, messageId));
+    storeChat({ messageId, agentId: target.id, role: 'assistant', senderName: target.name, text: reply, time: Date.now() });
     reportActivity(target.id, `Menerima handoff dari ${from ? from.id : msg.from}: ${reply}`).catch(() => {});
     await maybeFollowSop(ws, target, reply, messageId);
     await maybeCollaborate(ws, target, reply, task, messageId);
@@ -569,6 +760,40 @@ wss.on('connection', (ws) => {
     switch (msg.type) {
       case 'hello':
         send(ws, agentsStatus());
+        // Pin permanen dari database — aplikasi menggabungkan dengan
+        // pin lokalnya (relay menang bila ada).
+        send(ws, { type: 'pins', pins: relayDb.getPins() });
+        break;
+      case 'history': {
+        // Riwayat permanen dari database — aplikasi memintanya bila
+        // riwayat lokalnya kosong (mis. setelah install ulang).
+        const rows = relayDb.getHistory(msg.limit || 100);
+        send(ws, { type: 'history', messages: rows });
+        break;
+      }
+      case 'pin':
+        // Pesan yang di-pin aplikasi ikut tersimpan permanen di server.
+        relayDb.savePin({
+          agentId: msg.agentId || '',
+          senderName: (msg.message && msg.message.senderName) || msg.senderName || '',
+          text: (msg.message && msg.message.text) || msg.text || '',
+          imageUrl: (msg.message && msg.message.imageUrl) || msg.imageUrl || '',
+          time: (msg.message && msg.message.time) || msg.time || 0,
+        });
+        break;
+      case 'unpin':
+        relayDb.deletePin({
+          senderName: (msg.message && msg.message.senderName) || msg.senderName || '',
+          text: (msg.message && msg.message.text) || msg.text || '',
+          time: (msg.message && msg.message.time) || msg.time || 0,
+        });
+        break;
+      case 'backup':
+        // Aplikasi/agen meminta backup sekarang (Lapis 1 VPS + Lapis 2
+        // Drive bila dikonfigurasi). Balasan: backup_status.
+        backup.runBackup(relayDb)
+          .then((result) => send(ws, { type: 'backup_status', ok: true, ...result }))
+          .catch((err) => send(ws, { type: 'backup_status', ok: false, reason: err.message }));
         break;
       case 'chat':
         handleChat(ws, msg).catch((e) => console.warn(`[relay] chat error: ${e.message}`));
@@ -646,7 +871,9 @@ async function autoModeSweep() {
         owner,
         `Mode Otomatis: tugas ini sudah backlog lebih dari 48 jam — "${item.title || item.body}". Buat rencana status singkat: apa hambatannya, langkah berikutnya, dan kapan selesai.`
       );
-      broadcast(agentMessage(owner.id, plan, `auto-${Date.now()}`));
+      const autoId = `auto-${Date.now()}`;
+      broadcast(agentMessage(owner.id, plan, autoId));
+      storeChat({ messageId: autoId, agentId: owner.id, role: 'assistant', senderName: owner.name, text: plan, time: Date.now() });
       reportActivity(owner.id, `Mode Otomatis — rencana backlog >48 jam: ${plan}`).catch(() => {});
     } catch (err) {
       console.warn(`[relay] Mode Otomatis gagal untuk ${owner.id}: ${err.message}`);
@@ -758,6 +985,7 @@ async function autoChatRound() {
         if (!line) continue;
         said.push({ name: agent.name, text: line });
         broadcast(agentMessage(agent.id, line, `auto-chat-${roundId}-${i}`));
+        storeChat({ messageId: `auto-chat-${roundId}-${i}`, agentId: agent.id, role: 'assistant', senderName: agent.name, text: line, time: Date.now() });
       } catch (err) {
         console.warn(`[relay] Obrolan otomatis: otak ${agent.id} gagal: ${err.message}`);
       }
@@ -793,17 +1021,35 @@ function scheduleAutoChatRound(delayMs) {
 // obrolan begitu aplikasi terhubung.
 scheduleAutoChatRound(30000);
 
-server.listen(PORT, () => {
-  console.log(`[relay] suki-relay v${VERSION} jalan di port ${PORT} (brain=${BRAIN_MODE}, model=${JEROUTER_MODEL}, agen=${AGENTS.length})`);
-  console.log(`[relay] Obrolan otomatis TERUS-MENERUS, jeda ${AUTO_CHAT_GAP_MS} ms antar ronde (default hidup; aplikasi bisa mematikan via auto_chat).`);
-  console.log(`[relay] Rules jobdesk dimuat untuk ${Object.keys(RULES_BY_ID).length} agen (rules.json).`);
-  if (BRAIN_MODE === 'local-client') {
-    console.log('[relay] BRAIN_MODE=local-client — KHUSUS UJI LOKAL, bukan produksi.');
+// Start: inisialisasi database dulu (async), lalu dengarkan port.
+// Rules dari database (bila ada) lebih diutamakan daripada rules.json —
+// database disalin dari rules.json saat pertama start.
+(async () => {
+  await relayDb.init(RULES_BY_ID);
+  const dbRules = relayDb.getRules();
+  if (Object.keys(dbRules).length > 0) {
+    Object.assign(RULES_BY_ID, dbRules);
+    console.log(`[relay] Rules jobdesk dipakai dari database (${Object.keys(dbRules).length} agen).`);
   }
-  if (!MCP_TOKEN) {
-    console.warn('[relay] MCP_TOKEN kosong — lapor_aktivitas akan dilewati (chat tetap jalan).');
-  }
-  if (BRAIN_MODE === 'direct' && !JEROUTER_API_KEY) {
-    console.warn('[relay] JEROUTER_API_KEY kosong — mode direct tidak bisa menjawab sampai key diisi.');
-  }
-});
+  server.listen(PORT, () => {
+    console.log(`[relay] suki-relay v${VERSION} jalan di port ${PORT} (brain=${BRAIN_MODE}, model=${JEROUTER_MODEL}, agen=${AGENTS.length})`);
+    console.log(`[relay] Obrolan otomatis TERUS-MENERUS, jeda ${AUTO_CHAT_GAP_MS} ms antar ronde (default hidup; aplikasi bisa mematikan via auto_chat).`);
+    console.log(`[relay] Rules jobdesk dimuat untuk ${Object.keys(RULES_BY_ID).length} agen (rules.json${relayDb.isEnabled() ? ' + database' : ''}).`);
+    console.log(`[relay] Database permanen: ${relayDb.isEnabled() ? 'AKTIF (suki.db — riwayat, pin, rules, tugas)' : 'MATI — jalankan npm install di /opt/suki-relay'}.`);
+    // Backup dua lapis: sekali saat start, lalu tiap 24 jam. Bisa juga
+    // dipicu aplikasi/agen lewat pesan WS {type:'backup'}.
+    backup.runBackup(relayDb).catch((e) => console.warn(`[backup] start gagal: ${e.message}`));
+    setInterval(() => {
+      backup.runBackup(relayDb).catch((e) => console.warn(`[backup] berkala gagal: ${e.message}`));
+    }, 24 * 60 * 60 * 1000);
+    if (BRAIN_MODE === 'local-client') {
+      console.log('[relay] BRAIN_MODE=local-client — KHUSUS UJI LOKAL, bukan produksi.');
+    }
+    if (!MCP_TOKEN) {
+      console.warn('[relay] MCP_TOKEN kosong — lapor_aktivitas akan dilewati (chat tetap jalan).');
+    }
+    if (BRAIN_MODE === 'direct' && !JEROUTER_API_KEY) {
+      console.warn('[relay] JEROUTER_API_KEY kosong — mode direct tidak bisa menjawab sampai key diisi.');
+    }
+  });
+})();
