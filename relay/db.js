@@ -1,0 +1,243 @@
+// Suki Relay — penyimpanan permanen (SQLite via sql.js).
+//
+// SQLite murni-JS (WASM) — TIDAK butuh toolchain C++/node-gyp di VPS,
+// jadi `npm install` di /opt/suki-relay cukup. File database: suki.db
+// di folder relay. Kalau sql.js gagal dimuat (mis. npm install belum
+// jalan), semua fungsi jadi no-op dan relay tetap jalan seperti
+// sebelumnya (rules dari file, tanpa riwayat permanen).
+//
+// Tabel:
+// - chat_history: semua pesan yang lewat relay (owner + agen) — riwayat
+//   permanen di server, bukan cuma JSON lokal di HP (maks 100 pesan).
+// - pins: pesan yang di-pin (sinkron dengan aplikasi).
+// - agent_rules: memori/rules tiap agen — disalin dari rules.json saat
+//   pertama start; setelah itu database yang jadi sumber utama.
+// - tasks: cermin feed papan MCP — dipakai kalau feed gagal diambil.
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const DB_PATH = path.join(__dirname, 'suki.db');
+let SQL = null;
+let db = null;
+let enabled = false;
+
+function persist() {
+  if (!db) return;
+  try {
+    fs.writeFileSync(DB_PATH, Buffer.from(db.export()));
+  } catch (err) {
+    console.warn(`[relay-db] gagal tulis ${DB_PATH}: ${err.message}`);
+  }
+}
+
+async function init(seedRules) {
+  try {
+    const initSqlJs = require('sql.js');
+    SQL = await initSqlJs({
+      locateFile: (f) => path.join(__dirname, 'node_modules', 'sql.js', 'dist', f),
+    });
+  } catch (err) {
+    console.warn(`[relay-db] sql.js tidak bisa dimuat (${err.message}) — relay jalan tanpa database. Jalankan npm install di /opt/suki-relay.`);
+    return false;
+  }
+  try {
+    db = fs.existsSync(DB_PATH)
+      ? new SQL.Database(fs.readFileSync(DB_PATH))
+      : new SQL.Database();
+    db.run(`CREATE TABLE IF NOT EXISTS chat_history (
+      message_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, role TEXT NOT NULL,
+      sender_name TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',
+      image_url TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL
+    )`);
+    db.run(`CREATE TABLE IF NOT EXISTS pins (
+      key TEXT PRIMARY KEY, agent_id TEXT NOT NULL DEFAULT '',
+      sender_name TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',
+      image_url TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    )`);
+    db.run(`CREATE TABLE IF NOT EXISTS agent_rules (
+      agent_id TEXT PRIMARY KEY, rules TEXT NOT NULL DEFAULT '',
+      updated_at INTEGER NOT NULL
+    )`);
+    db.run(`CREATE TABLE IF NOT EXISTS tasks (
+      key TEXT PRIMARY KEY, agent_id TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT '', time TEXT NOT NULL DEFAULT '',
+      updated_at INTEGER NOT NULL
+    )`);
+    // Seed rules dari file rules.json bila tabel masih kosong.
+    const count = db.exec('SELECT COUNT(*) AS n FROM agent_rules')[0].values[0][0];
+    if (count === 0 && seedRules && typeof seedRules === 'object') {
+      const now = Date.now();
+      const stmt = db.prepare('INSERT INTO agent_rules (agent_id, rules, updated_at) VALUES (?, ?, ?)');
+      for (const [agentId, rules] of Object.entries(seedRules)) {
+        if (typeof rules === 'string' && rules.trim()) stmt.run([agentId, rules, now]);
+      }
+      stmt.free();
+      persist();
+      console.log(`[relay-db] rules ${Object.keys(seedRules).length} agen disalin ke database.`);
+    }
+    // Prune riwayat lama (maks 2000 baris) supaya file tidak membengkak.
+    db.run(`DELETE FROM chat_history WHERE message_id IN (
+      SELECT message_id FROM chat_history ORDER BY time DESC LIMIT -1 OFFSET 2000
+    )`);
+    persist();
+    enabled = true;
+    console.log('[relay-db] SQLite aktif (suki.db).');
+    return true;
+  } catch (err) {
+    console.warn(`[relay-db] gagal buka database (${err.message}) — relay jalan tanpa database.`);
+    db = null;
+    return false;
+  }
+}
+
+function isEnabled() {
+  return enabled;
+}
+
+function saveChat({ messageId, agentId, role, senderName, text, imageUrl, time }) {
+  if (!db) return;
+  try {
+    db.run(
+      'INSERT OR IGNORE INTO chat_history (message_id, agent_id, role, sender_name, text, image_url, time) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [
+        String(messageId || `m-${Date.now()}`),
+        String(agentId || ''),
+        String(role || 'assistant'),
+        String(senderName || ''),
+        String(text || ''),
+        String(imageUrl || ''),
+        Number(time || Date.now()),
+      ]
+    );
+    persist();
+  } catch (err) {
+    console.warn(`[relay-db] saveChat gagal: ${err.message}`);
+  }
+}
+
+function getHistory(limit) {
+  if (!db) return [];
+  const n = Math.max(1, Math.min(500, Number(limit) || 100));
+  const res = db.exec(
+    `SELECT message_id, agent_id, role, sender_name, text, image_url, time
+     FROM (SELECT * FROM chat_history ORDER BY time DESC LIMIT ${n})
+     ORDER BY time ASC`
+  );
+  if (!res.length) return [];
+  return res[0].values.map((row) => ({
+    messageId: row[0],
+    agentId: row[1],
+    role: row[2],
+    senderName: row[3],
+    text: row[4],
+    imageUrl: row[5],
+    time: row[6],
+  }));
+}
+
+function getPins() {
+  if (!db) return [];
+  const res = db.exec('SELECT agent_id, sender_name, text, image_url, time FROM pins ORDER BY created_at ASC');
+  if (!res.length) return [];
+  return res[0].values.map((row) => ({
+    agentId: row[0],
+    senderName: row[1],
+    text: row[2],
+    imageUrl: row[3],
+    time: row[4],
+  }));
+}
+
+function pinKey(senderName, text, time) {
+  return `${Number(time || 0)}::${String(senderName || '')}::${String(text || '').slice(0, 120)}`;
+}
+
+function savePin({ agentId, senderName, text, imageUrl, time }) {
+  if (!db) return;
+  try {
+    db.run(
+      'INSERT OR REPLACE INTO pins (key, agent_id, sender_name, text, image_url, time, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [
+        pinKey(senderName, text, time),
+        String(agentId || ''),
+        String(senderName || ''),
+        String(text || ''),
+        String(imageUrl || ''),
+        Number(time || 0),
+        Date.now(),
+      ]
+    );
+    persist();
+  } catch (err) {
+    console.warn(`[relay-db] savePin gagal: ${err.message}`);
+  }
+}
+
+function deletePin({ senderName, text, time }) {
+  if (!db) return;
+  try {
+    db.run('DELETE FROM pins WHERE key = ?', [pinKey(senderName, text, time)]);
+    persist();
+  } catch (err) {
+    console.warn(`[relay-db] deletePin gagal: ${err.message}`);
+  }
+}
+
+function getRules() {
+  if (!db) return {};
+  const out = {};
+  const res = db.exec('SELECT agent_id, rules FROM agent_rules');
+  if (res.length) {
+    for (const [agentId, rules] of res[0].values) out[agentId] = rules;
+  }
+  return out;
+}
+
+function syncTasks(items) {
+  if (!db || !Array.isArray(items)) return;
+  try {
+    const now = Date.now();
+    const stmt = db.prepare('INSERT OR REPLACE INTO tasks (key, agent_id, title, body, status, time, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    for (const it of items) {
+      const title = String(it.title || '');
+      const body = String(it.body || '');
+      if (!title && !body) continue;
+      const key = `${it.agentId || ''}::${(title || body).slice(0, 120)}`;
+      stmt.run([key, String(it.agentId || ''), title, body, String(it.status || ''), String(it.time || ''), now]);
+    }
+    stmt.free();
+    persist();
+  } catch (err) {
+    console.warn(`[relay-db] syncTasks gagal: ${err.message}`);
+  }
+}
+
+function getTasks() {
+  if (!db) return [];
+  const res = db.exec('SELECT agent_id, title, body, status, time FROM tasks ORDER BY updated_at DESC LIMIT 200');
+  if (!res.length) return [];
+  return res[0].values.map((row) => ({
+    agentId: row[0],
+    title: row[1],
+    body: row[2],
+    status: row[3],
+    time: row[4],
+  }));
+}
+
+module.exports = {
+  init,
+  isEnabled,
+  saveChat,
+  getHistory,
+  getPins,
+  savePin,
+  deletePin,
+  getRules,
+  syncTasks,
+  getTasks,
+};
