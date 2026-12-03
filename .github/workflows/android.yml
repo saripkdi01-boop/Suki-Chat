@@ -2,6 +2,8 @@
 # Jalur build yang direkomendasikan: tanpa Android SDK lokal.
 # Setiap push ke branch main membangun APK debug dan mengunggahnya sebagai artifact.
 name: Build Suki Chat APK
+permissions:
+  contents: write
 
 on:
   push:
