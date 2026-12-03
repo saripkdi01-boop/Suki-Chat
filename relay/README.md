@@ -90,6 +90,53 @@ Jerouter diganti dengan menjalankan `client.py` konektor Jerouter; key tetap
 di dalam surrogate exchange konektor dan tidak pernah muncul di kode/log
 relay. Jangan pakai mode ini di produksi.
 
+## Cadangan bila Jerouter mati
+
+Otak relay hanyalah panggilan `POST {BASE_URL}/v1/chat/completions` format
+OpenAI-compatible. Ganti penyedia = ganti 3 nilai di `/opt/suki-relay/.env`,
+tanpa ubah kode:
+
+```bash
+# Cadangan utama — Groq (gratis, daftar: https://console.groq.com)
+JEROUTER_BASE_URL=https://api.groq.com/openai/v1
+JEROUTER_API_KEY=<redacted>
+JEROUTER_MODEL=openai/gpt-oss-120b
+
+# atau cadangan kedua — OpenRouter (gratis, daftar: https://openrouter.ai/keys)
+JEROUTER_BASE_URL=https://openrouter.ai/api/v1
+JEROUTER_API_KEY=<redacted>
+JEROUTER_MODEL=google/gemma-4-31b-it:free
+```
+
+Lalu:
+
+```bash
+systemctl restart suki-relay
+curl http://127.0.0.1:8787/health
+```
+
+- **Kunci API dibuat pemilik sendiri** — daftar di https://console.groq.com
+  (menu API Keys) atau https://openrouter.ai/keys, lalu tempel kuncinya ke
+  `.env`. Mario tidak membuat akun atau kunci.
+- **Groq (cadangan utama, diverifikasi 2026-12-03 dari dokumen resmi
+  console.groq.com/docs/rate-limits):** paket Free — model
+  `openai/gpt-oss-120b` (status produksi, konteks 131K) 30 permintaan/menit,
+  1.000 permintaan/hari, 8.000 token/menit, 200.000 token/hari. Alternatif
+  lebih cepat: `openai/gpt-oss-20b`, batas sama. Model Llama tidak lagi
+  gratis (khusus enterprise sejak 16 Agu 2026) — jangan dipakai.
+- **OpenRouter (cadangan kedua, diverifikasi 2026-12-03 dari daftar model
+  live https://openrouter.ai/api/v1/models):** model
+  `google/gemma-4-31b-it:free` (harga $0). Batas model gratis: 20
+  permintaan/menit, 50 permintaan/hari bila akun belum pernah beli kredit,
+  1.000 permintaan/hari setelah pembelian kredit minimal $10 sekali.
+  Daftar model gratisnya berganti-ganti — cek ulang ID model di
+  https://openrouter.ai/models saat akan beralih.
+- **Jujur soal batas gratis:** obrolan otomatis terus-menerus memanggil model
+  ~10–16 kali per menit (3 panggilan per ronde), jadi jatah gratis 1.000/hari
+  habis dalam ~1–2 jam obrolan nonstop. Paket gratis cukup sebagai cadangan
+  untuk pemakaian interaktif / sesi singkat; untuk obrolan nonstop seharian
+  perlu paket berbayar (Groq Developer bayar-pakai, atau kredit OpenRouter).
+
 ## Deploy satu perintah (Ubuntu 2C/4G)
 
 Jalankan di VPS sebagai root (Node 20+, repo sudah berisi folder `relay/`):
