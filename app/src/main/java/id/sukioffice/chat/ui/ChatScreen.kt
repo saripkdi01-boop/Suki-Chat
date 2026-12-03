@@ -75,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -677,6 +678,8 @@ private fun MessageBubble(
     val isUser = message.role.toString().equals("user", ignoreCase = true)
     // Tekan lama bubble: menu Salin pesan / Pin pesan (ala Telegram).
     var menuExpanded by remember { mutableStateOf(false) }
+    // Gambar lampiran agen: ketuk untuk lihat besar.
+    var fullImage by remember { mutableStateOf(false) }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -717,6 +720,21 @@ private fun MessageBubble(
                             }
                         )
                         Spacer(modifier = Modifier.height(2.dp))
+                    }
+                    if (message.imageUrl.isNotBlank()) {
+                        // Gambar lampiran agen (dari field imageUrl relay):
+                        // tampil di bubble, ketuk untuk lihat besar.
+                        NetworkImage(
+                            url = message.imageUrl,
+                            contentDescription = "Gambar dari " +
+                                message.senderName.ifBlank { "agen" },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 240.dp),
+                            contentScale = ContentScale.Crop,
+                            onClick = { fullImage = true }
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
                     }
                     if (message.audioPath.isNotBlank()) {
                         VoiceBubbleRow(
@@ -771,6 +789,12 @@ private fun MessageBubble(
                 )
             }
         }
+    }
+    if (fullImage && message.imageUrl.isNotBlank()) {
+        FullScreenImageDialog(
+            url = message.imageUrl,
+            onDismiss = { fullImage = false }
+        )
     }
 }
 
