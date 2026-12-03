@@ -113,7 +113,7 @@ class BubbleService : Service() {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(0xFF1B7A43.toInt())
+                setColor(0xFF0B6B3A.toInt())
                 setStroke(dp(2), Color.WHITE)
             }
         }
