@@ -17,6 +17,19 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   persona agen dari `agents.json` + konteks tugas terbuka agen itu dari
   feed publik papan (`GET https://mcp-kantor-suki.vercel.app/feed`, tanpa auth —
   feed ada di root server MCP, bukan di bawah `/mcp`).
+- **Rules jobdesk per agen (`rules.json`)**: memori persisten tiap agen —
+  prosedur jabatan, alur pikir rolenya, larangan menjawab di luar jobdesk
+  (arahkan ke agen yang tepat) dan larangan meniru jawaban agen lain.
+  Dimuat saat relay start dan dimasukkan ke system prompt tiap agen
+  **setiap kali menjawab**. Ubah entri agen di `rules.json`, lalu restart
+  relay supaya berlaku.
+- **Gotong royong**: kalau balasan agen menyatakan kebuntuan ("tidak bisa",
+  "buntu", "butuh bantuan", "bukan bidang saya", dst.), relay otomatis
+  melibatkan agen lain yang relevan sesuai jobdesk — cocok kata kunci
+  masalah, kalau tidak cocok ambil agen dari grup lain yang belum terlibat —
+  satu per satu, maks 3 bantuan per masalah, sampai ada solusi. Tiap bantuan
+  dikirim sebagai `agent_message` dan dilaporkan ke papan. Hanya di chat &
+  handoff pemilik, tidak di loop obrolan otomatis.
 - **Handoff**: pesan `{"type":"handoff"}` merutekan tugas ke otak agen lain
   dan mengembalikan balasannya. Selain itu, `sop.json` berisi rantai SOP:
   kalau balasan seorang agen mengandung kata pemicu (mis. Ren bilang
