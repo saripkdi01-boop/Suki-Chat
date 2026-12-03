@@ -16,17 +16,20 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
  * Pesan yang datang dari relay. `type` mengikuti protokol relay:
- * "agent_message" (balasan agen), "agent_typing", "agents_status", "error", "pong".
+ * "agent_message" (balasan agen), "agent_message_chunk" (potongan jawaban
+ * streaming), "agent_typing", "agents_status", "error", "pong".
  * Untuk "agent_message", [agentId]/[text]/[messageId] terisi; untuk tipe lain
  * bisa kosong dan [type]-lah yang dibaca. [replyTo] hanya terisi pada
  * balasan mode "Semua agen": ID permintaan chat_all yang dijawab pesan ini.
  * [imageUrl] terisi bila balasan agen memuat gambar Markdown
  * `![ket](url)` — relay mengekstrak URL gambar pertamanya.
+ * [chunk] terisi pada "agent_message_chunk": potongan jawaban streaming.
  */
 data class RelayMessage(
     val agentId: String,
@@ -34,7 +37,8 @@ data class RelayMessage(
     val messageId: String,
     val type: String,
     val replyTo: String = "",
-    val imageUrl: String = ""
+    val imageUrl: String = "",
+    val chunk: String = ""
 )
 
 sealed interface RelayState {
@@ -63,6 +67,12 @@ class RelayClient {
 
     private val _incoming = MutableSharedFlow<RelayMessage>(extraBufferCapacity = 64)
     val incoming: SharedFlow<RelayMessage> = _incoming.asSharedFlow()
+
+    // Daftar pin + riwayat permanen dari relay (database server).
+    private val _incomingPins = MutableSharedFlow<List<ChatMessage>>(extraBufferCapacity = 4)
+    val incomingPins: SharedFlow<List<ChatMessage>> = _incomingPins.asSharedFlow()
+    private val _incomingHistory = MutableSharedFlow<List<ChatMessage>>(extraBufferCapacity = 4)
+    val incomingHistory: SharedFlow<List<ChatMessage>> = _incomingHistory.asSharedFlow()
 
     private var socket: WebSocket? = null
     private var url: String = ""
@@ -121,6 +131,47 @@ class RelayClient {
         return ws.send(payload)
     }
 
+    /** Minta riwayat permanen dari database relay (dipakai bila riwayat lokal kosong). */
+    fun sendHistoryRequest(limit: Int = 100): Boolean {
+        val ws = socket ?: return false
+        return ws.send(JSONObject().put("type", "history").put("limit", limit).toString())
+    }
+
+    /** Teruskan pin/unpin ke relay supaya tersimpan permanen di server. */
+    fun sendPin(message: ChatMessage): Boolean {
+        val ws = socket ?: return false
+        return ws.send(
+            JSONObject()
+                .put("type", "pin")
+                .put("message", messageToJson(message))
+                .toString()
+        )
+    }
+
+    fun sendUnpin(message: ChatMessage): Boolean {
+        val ws = socket ?: return false
+        return ws.send(
+            JSONObject()
+                .put("type", "unpin")
+                .put("message", messageToJson(message))
+                .toString()
+        )
+    }
+
+    /** Minta relay menjalankan backup sekarang (Lapis 1 VPS + Lapis 2 Drive). */
+    fun sendBackupRequest(): Boolean {
+        val ws = socket ?: return false
+        return ws.send(JSONObject().put("type", "backup").toString())
+    }
+
+    private fun messageToJson(m: ChatMessage): JSONObject =
+        JSONObject()
+            .put("agentId", "")
+            .put("senderName", m.senderName)
+            .put("text", m.text)
+            .put("imageUrl", m.imageUrl)
+            .put("time", m.time)
+
     private fun openSocket() {
         if (!wantConnection) return
         _state.value = RelayState.Connecting
@@ -136,13 +187,24 @@ class RelayClient {
                 runCatching {
                     val obj = JSONObject(text)
                     val type = obj.optString("type")
+                    // Daftar pin / riwayat permanen: bentuknya array, bukan
+                    // satu pesan — diteruskan lewat flow khusus.
+                    if (type == "pins") {
+                        _incomingPins.tryEmit(parseMessages(obj.optJSONArray("pins")))
+                        return@runCatching
+                    }
+                    if (type == "history") {
+                        _incomingHistory.tryEmit(parseMessages(obj.optJSONArray("messages")))
+                        return@runCatching
+                    }
                     val msg = RelayMessage(
                         agentId = obj.optString("agentId"),
                         text = obj.optString("text"),
                         messageId = obj.optString("messageId"),
                         type = type,
                         replyTo = obj.optString("replyTo"),
-                        imageUrl = obj.optString("imageUrl")
+                        imageUrl = obj.optString("imageUrl"),
+                        chunk = obj.optString("chunk")
                     )
                     _incoming.tryEmit(msg)
                     // "error" dari relay HANYA berarti satu pesan gagal (mis. otak
@@ -162,6 +224,23 @@ class RelayClient {
                 else _state.value = RelayState.Failed(t.message ?: "koneksi gagal")
             }
         })
+    }
+
+    /** Parse array pesan relay (pins/history) menjadi ChatMessage. */
+    private fun parseMessages(array: JSONArray?): List<ChatMessage> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { i ->
+            array.optJSONObject(i)?.let { o ->
+                val agentId = o.optString("agentId")
+                ChatMessage(
+                    role = if (agentId.isNotBlank()) "assistant" else o.optString("role", "assistant"),
+                    text = o.optString("text"),
+                    time = o.optLong("time", 0L),
+                    senderName = o.optString("senderName", o.optString("sender", "")),
+                    imageUrl = o.optString("imageUrl", "")
+                )
+            }
+        }
     }
 
     private fun scheduleReconnect(reason: String) {
