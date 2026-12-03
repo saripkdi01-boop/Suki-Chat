@@ -22,6 +22,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -173,6 +174,9 @@ fun NetworkImage(
 }
 
 /** Gambar layar penuh (latar hitam, tombol X di kanan atas). */
+// DialogProperties masih @ExperimentalComposeUiApi di Compose 1.7.0 —
+// tanpa opt-in ini kompilasi gagal (penyebab run CI 74-105 gagal).
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun FullScreenImageDialog(url: String, onDismiss: () -> Unit) {
     Dialog(
