@@ -5,6 +5,8 @@ import id.sukioffice.chat.data.AgentStore
 import id.sukioffice.chat.data.SecureStore
 import id.sukioffice.chat.data.McpBoardClient
 import id.sukioffice.chat.data.ChatRepository
+import id.sukioffice.chat.data.RelayClient
+import id.sukioffice.chat.data.RelayStore
 
 class AppContainer(context: Context) {
 
@@ -16,5 +18,10 @@ class AppContainer(context: Context) {
 
     val mcpBoardClient: McpBoardClient = McpBoardClient()
 
-    val chatRepository: ChatRepository = ChatRepository(appContext, agentStore, secureStore)
+    val relayStore: RelayStore = RelayStore(appContext)
+
+    val relayClient: RelayClient = RelayClient()
+
+    val chatRepository: ChatRepository =
+        ChatRepository(appContext, agentStore, secureStore, relayClient)
 }
