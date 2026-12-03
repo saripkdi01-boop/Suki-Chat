@@ -10,9 +10,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -26,12 +28,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import id.sukioffice.chat.data.AgentRegistry
 import id.sukioffice.chat.AppContainer
+import id.sukioffice.chat.data.AgentRegistry
 import id.sukioffice.chat.data.JerouterClient
+import id.sukioffice.chat.ui.components.AgentAvatar
 import kotlinx.coroutines.launch
 
 data class BenchRow(
@@ -58,14 +60,24 @@ fun BenchmarkScreen(container: AppContainer) {
     val scope = rememberCoroutineScope()
     val total = AgentRegistry.agents.size
 
+    val okCount = results.value.values.count { it.status == "OK" }
+    val failCount = results.value.values.count { it.status == "Gagal" }
+    val avgMs = results.value.values.map { it.ms }.average().takeIf { it.isFinite() } ?: 0.0
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        Text(
+            text = "Benchmark",
+            style = MaterialTheme.typography.titleLarge
+        )
+
         Card(
             modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(
                 containerColor = MaterialTheme.colorScheme.secondaryContainer
             )
@@ -81,6 +93,7 @@ fun BenchmarkScreen(container: AppContainer) {
         if (apiKey.isBlank()) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.errorContainer
                 )
@@ -143,11 +156,37 @@ fun BenchmarkScreen(container: AppContainer) {
             }
         }
 
-        Text(
-            text = "Selesai $progress / $total",
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium
-        )
+        if (running || progress > 0) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                LinearProgressIndicator(
+                    progress = { progress / total.toFloat() },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Selesai $progress / $total",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (progress > 0) {
+                        Text(
+                            text = "$okCount OK • $failCount gagal • rata-rata ${avgMs.toInt()} ms",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        } else {
+            Text(
+                text = "Belum ada hasil — jalankan benchmark untuk mengukur latensi tiap agen.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
 
         LazyColumn(
             modifier = Modifier.weight(1f),
@@ -155,24 +194,40 @@ fun BenchmarkScreen(container: AppContainer) {
         ) {
             items(AgentRegistry.agents) { agent ->
                 val row = results.value[agent.id]
-                Card(modifier = Modifier.fillMaxWidth()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = agent.name,
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodyLarge
+                        AgentAvatar(
+                            name = agent.name,
+                            color = agent.color,
+                            size = 40.dp
                         )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = agent.name,
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                            Text(
+                                text = agent.role,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         Text(
                             text = row?.status ?: "—",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium,
                             color = when (row?.status) {
-                                "OK" -> Color(0xFF2E7D32)
+                                "OK" -> MaterialTheme.colorScheme.primary
                                 "Gagal" -> MaterialTheme.colorScheme.error
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             }
