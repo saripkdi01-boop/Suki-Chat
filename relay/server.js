@@ -506,7 +506,7 @@ setInterval(() => {
 // berikutnya langsung dijadwalkan setelah jeda singkat AUTO_CHAT_GAP_MS
 // (default 5 detik) — tanpa timer 5 menit. Topik bergilir: feed papan
 // terbaru yang belum dipakai di 4 ronde terakhir; bila tidak ada, putar
-// 4 topik default bergilir. Tiga agen bicara, masing-masing SATU baris
+// 4 topik default bergilir. Lima agen bicara, masing-masing SATU baris
 // singkat (1-2 kalimat), tiap baris di-broadcast ke semua aplikasi yang
 // terhubung sebagai agent_message dengan messageId "auto-chat-<ronde>-<giliran>".
 // Satu ronde dalam satu waktu; gagal panggil otak = warning di log, ronde
@@ -515,7 +515,7 @@ setInterval(() => {
 // papan tidak dibanjiri obrolan. Aplikasi bisa mematikan/menghidupkan
 // loop dengan pesan {"type":"auto_chat","enabled":bool} (default hidup).
 // CATATAN: obrolan terus-menerus berarti panggilan model ke Jerouter juga
-// jalan terus (tiap ronde ~3 panggilan).
+// jalan terus (tiap ronde ~5 panggilan).
 const AUTO_CHAT_DEFAULT_TOPICS = [
   'progres Suki Office minggu ini: apa yang sudah selesai dan apa yang masih tertunda?',
   'ide konten baru untuk Suki Apps minggu depan?',
@@ -568,13 +568,13 @@ function pickAutoChatAgents(ownerId) {
   const owner = ownerId ? AGENT_BY_ID.get(ownerId) : null;
   if (owner) picked.push(owner);
   let guard = 0;
-  while (picked.length < 3 && guard < AGENTS.length * 2) {
+  while (picked.length < 5 && guard < AGENTS.length * 2) {
     const cand = AGENTS[autoChatCursor % AGENTS.length];
     autoChatCursor += 1;
     guard += 1;
     if (!picked.some((a) => a.id === cand.id)) picked.push(cand);
   }
-  return picked.slice(0, 3);
+  return picked.slice(0, 5);
 }
 
 async function autoChatRound() {
