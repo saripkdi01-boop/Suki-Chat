@@ -6,7 +6,6 @@ import android.media.MediaPlayer
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,14 +15,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Mic
@@ -35,14 +37,16 @@ import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -78,6 +82,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** Mode chat di layar utama: satu agen, ronde otomatis, atau semua agen. */
+private enum class ChatMode { SINGLE, AUTO, ALL }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(container: AppContainer) {
@@ -89,6 +96,10 @@ fun ChatScreen(container: AppContainer) {
     var selectedAgentId by remember { mutableStateOf("mario") }
     val selectedAgent = AgentRegistry.agents.find { it.id == selectedAgentId }
         ?: AgentRegistry.agents.first { it.id == "mario" }
+    // Mode chat aktif; default Ronde otomatis (feed obrolan seperti v2.2).
+    var chatMode by remember { mutableStateOf(ChatMode.AUTO) }
+    var modeMenuExpanded by remember { mutableStateOf(false) }
+    var agentMenuExpanded by remember { mutableStateOf(false) }
     var autoChatEnabled by remember { mutableStateOf(true) }
     var listening by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
@@ -105,17 +116,25 @@ fun ChatScreen(container: AppContainer) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
-    fun sendVoiceText(text: String) {
+    /** Kirim pesan owner sesuai mode aktif: satu agen, atau semua agen. */
+    fun sendCurrent(text: String) {
         val clean = text.trim()
         if (clean.isEmpty() || sending) return
         sending = true
         scope.launch {
             try {
-                container.chatRepository.send(clean, selectedAgentId)
+                when (chatMode) {
+                    ChatMode.ALL -> container.chatRepository.sendAll(clean)
+                    else -> container.chatRepository.send(clean, selectedAgentId)
+                }
             } finally {
                 sending = false
             }
         }
+    }
+
+    fun sendVoiceText(text: String) {
+        sendCurrent(text)
     }
 
     fun startSttListening() {
@@ -321,20 +340,78 @@ fun ChatScreen(container: AppContainer) {
                 )
             }
 
-            // Pemilih agen: ketuk nama agen, pesan berikutnya dijawab agen itu.
-            Row(
+            // Pemilih mode: tersembunyi di balik satu tombol yang menampilkan
+            // mode aktif; ketuk untuk memilih "Satu agen" (lalu pilih agen),
+            // "Ronde otomatis", atau "Semua agen". Tidak ada lagi deretan
+            // chip yang di-scroll ke samping.
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                AgentRegistry.agents.forEach { agent ->
-                    FilterChip(
-                        selected = agent.id == selectedAgentId,
-                        onClick = { selectedAgentId = agent.id },
-                        label = { Text(agent.name) }
+                OutlinedButton(
+                    onClick = { modeMenuExpanded = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = when (chatMode) {
+                            ChatMode.SINGLE -> "Mode: Satu agen — ${selectedAgent.name}"
+                            ChatMode.AUTO -> "Mode: Ronde otomatis"
+                            ChatMode.ALL -> "Mode: Semua agen"
+                        },
+                        modifier = Modifier.weight(1f)
                     )
+                    Icon(
+                        imageVector = Icons.Filled.ArrowDropDown,
+                        contentDescription = "Pilih mode chat"
+                    )
+                }
+                DropdownMenu(
+                    expanded = modeMenuExpanded,
+                    onDismissRequest = { modeMenuExpanded = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Satu agen") },
+                        onClick = {
+                            modeMenuExpanded = false
+                            agentMenuExpanded = true
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Ronde otomatis") },
+                        onClick = {
+                            chatMode = ChatMode.AUTO
+                            modeMenuExpanded = false
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Semua agen") },
+                        onClick = {
+                            chatMode = ChatMode.ALL
+                            modeMenuExpanded = false
+                        }
+                    )
+                }
+                DropdownMenu(
+                    expanded = agentMenuExpanded,
+                    onDismissRequest = { agentMenuExpanded = false }
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .heightIn(max = 420.dp)
+                    ) {
+                        AgentRegistry.agents.forEach { agent ->
+                            DropdownMenuItem(
+                                text = { Text("${agent.name} — ${agent.role}") },
+                                onClick = {
+                                    selectedAgentId = agent.id
+                                    chatMode = ChatMode.SINGLE
+                                    agentMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
                 }
             }
 
@@ -352,6 +429,7 @@ fun ChatScreen(container: AppContainer) {
                     placeholder = {
                         Text(
                             if (listening) "Mendengarkan..."
+                            else if (chatMode == ChatMode.ALL) "Tulis perintah untuk semua agen..."
                             else "Tulis perintah untuk ${selectedAgent.name}..."
                         )
                     },
@@ -390,14 +468,7 @@ fun ChatScreen(container: AppContainer) {
                     onClick = {
                         val text = input.trim()
                         if (text.isNotEmpty() && !sending) {
-                            sending = true
-                            scope.launch {
-                                try {
-                                    container.chatRepository.send(text, selectedAgentId)
-                                } finally {
-                                    sending = false
-                                }
-                            }
+                            sendCurrent(text)
                             input = ""
                         }
                     },
