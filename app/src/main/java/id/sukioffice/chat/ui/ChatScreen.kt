@@ -6,6 +6,8 @@ import android.media.MediaPlayer
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +19,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
@@ -26,11 +30,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VolumeOff
@@ -50,6 +57,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -62,11 +70,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import id.sukioffice.chat.AppContainer
@@ -79,6 +90,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -101,6 +113,12 @@ fun ChatScreen(container: AppContainer) {
     var modeMenuExpanded by remember { mutableStateOf(false) }
     var agentMenuExpanded by remember { mutableStateOf(false) }
     var autoChatEnabled by remember { mutableStateOf(true) }
+    // Banner Mode Otomatis bisa ditutup; tetap terlihat sampai pengguna menutupnya.
+    var showAutoBanner by rememberSaveable { mutableStateOf(true) }
+    // Daftar pin (ala Telegram) — bar di paling atas; daftarnya baru muncul
+    // saat pin diketuk.
+    val pinned by container.chatRepository.pinned.collectAsState()
+    var pinMenuExpanded by remember { mutableStateOf(false) }
     var listening by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
     var ttsEnabled by remember { mutableStateOf(false) }
@@ -259,19 +277,42 @@ fun ChatScreen(container: AppContainer) {
                     }
                 },
                 actions = {
-                    IconButton(onClick = {
-                        ttsEnabled = !ttsEnabled
-                        if (!ttsEnabled) ttsHelper.stop()
-                    }) {
+                    // Bila banner ditutup, ikon info kecil ini menampilkannya lagi.
+                    // Tombol 40dp: di bawah anjuran Material3 (48dp), tapi sesuai
+                    // permintaan pemilik supaya tampilan lebih ringkas.
+                    if (!showAutoBanner) {
+                        IconButton(
+                            onClick = { showAutoBanner = true },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Info,
+                                contentDescription = "Tentang Mode Otomatis",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            ttsEnabled = !ttsEnabled
+                            if (!ttsEnabled) ttsHelper.stop()
+                        },
+                        modifier = Modifier.size(40.dp)
+                    ) {
                         Icon(
                             imageVector = if (ttsEnabled) Icons.Filled.VolumeUp else Icons.Filled.VolumeOff,
-                            contentDescription = if (ttsEnabled) "Matikan suara balasan" else "Bacakan balasan"
+                            contentDescription = if (ttsEnabled) "Matikan suara balasan" else "Bacakan balasan",
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                    IconButton(onClick = { container.chatRepository.clearHistory() }) {
+                    IconButton(
+                        onClick = { container.chatRepository.clearHistory() },
+                        modifier = Modifier.size(40.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Filled.Delete,
-                            contentDescription = "Hapus riwayat"
+                            contentDescription = "Hapus riwayat",
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 },
@@ -286,7 +327,112 @@ fun ChatScreen(container: AppContainer) {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            AutoModeBannerBox()
+            // Bar pin ala Telegram di paling atas: satu baris ringkas; ketuk
+            // untuk melihat daftar pesan yang di-pin (bernomor). Ketuk item
+            // untuk lompat ke pesannya, X untuk lepas pin.
+            val clipboard = LocalClipboardManager.current
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { pinMenuExpanded = true }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PushPin,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (pinned.isEmpty()) {
+                            "Pesan yang di-pin"
+                        } else {
+                            "Pesan yang di-pin (${pinned.size})"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        imageVector = Icons.Filled.ArrowDropDown,
+                        contentDescription = "Lihat pesan yang di-pin",
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = pinMenuExpanded,
+                    onDismissRequest = { pinMenuExpanded = false }
+                ) {
+                    if (pinned.isEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text("Belum ada pesan yang di-pin") },
+                            onClick = { pinMenuExpanded = false }
+                        )
+                    } else {
+                        pinned.forEachIndexed { index, pinnedMsg ->
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(
+                                            text = "${index + 1}. " +
+                                                pinnedMsg.senderName.ifBlank { "Owner" } +
+                                                " — " + pinnedMsg.text.take(60),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 2
+                                        )
+                                        Text(
+                                            text = formatTime(pinnedMsg.time),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    pinMenuExpanded = false
+                                    val target = messages.indexOfFirst {
+                                        it.time == pinnedMsg.time && it.text == pinnedMsg.text
+                                    }
+                                    if (target >= 0) {
+                                        scope.launch { listState.animateScrollToItem(target) }
+                                    }
+                                },
+                                trailingIcon = {
+                                    IconButton(
+                                        onClick = {
+                                            container.chatRepository.unpinMessage(pinnedMsg)
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Close,
+                                            contentDescription = "Lepas pin",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (showAutoBanner) {
+                AutoModeBannerBox(onDismiss = { showAutoBanner = false })
+            }
+
+            // Pemisah tanggal ala WhatsApp ("Hari ini" / "Kemarin" /
+            // "3 Desember 2026") disisipkan tiap ganti hari. todayKey ikut
+            // jadi kunci remember supaya label "Hari ini/Kemarin" tidak basi
+            // setelah tengah malam.
+            val todayKey = dayKey(System.currentTimeMillis())
+            val chatItems = remember(messages, todayKey) { buildChatItems(messages) }
 
             LazyColumn(
                 state = listState,
@@ -312,8 +458,25 @@ fun ChatScreen(container: AppContainer) {
                         }
                     }
                 }
-                items(messages) { message ->
-                    MessageBubble(message)
+                items(chatItems) { item ->
+                    when (item) {
+                        is ChatListItem.DateSeparator -> DateSeparatorChip(item.label)
+                        is ChatListItem.MessageItem -> MessageBubble(
+                            message = item.message,
+                            isPinned = container.chatRepository.isPinned(item.message),
+                            onCopy = {
+                                clipboard.setText(AnnotatedString(item.message.text))
+                                Toast.makeText(context, "Pesan disalin", Toast.LENGTH_SHORT).show()
+                            },
+                            onTogglePin = {
+                                if (container.chatRepository.isPinned(item.message)) {
+                                    container.chatRepository.unpinMessage(item.message)
+                                } else {
+                                    container.chatRepository.pinMessage(item.message)
+                                }
+                            }
+                        )
+                    }
                 }
             }
 
@@ -415,12 +578,15 @@ fun ChatScreen(container: AppContainer) {
                 }
             }
 
+            // Baris ketik: tombol 40dp (di bawah anjuran Material3 48dp, tapi
+            // sesuai permintaan pemilik supaya ringkas) + jarak antar tombol
+            // dipersempit, supaya kolom ketik dapat ruang lebih lebar.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 OutlinedTextField(
                     value = input,
@@ -445,11 +611,13 @@ fun ChatScreen(container: AppContainer) {
                         if (!recording) {
                             if (listening) stopSttListening() else requestMicOrRun("stt")
                         }
-                    }
+                    },
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = if (listening) Icons.Filled.MicOff else Icons.Filled.Mic,
-                        contentDescription = if (listening) "Berhenti mendengarkan" else "Bicara (ubah jadi teks)"
+                        contentDescription = if (listening) "Berhenti mendengarkan" else "Bicara (ubah jadi teks)",
+                        modifier = Modifier.size(20.dp)
                     )
                 }
                 IconButton(
@@ -457,11 +625,13 @@ fun ChatScreen(container: AppContainer) {
                         if (!listening) {
                             if (recording) stopVoiceRecording() else requestMicOrRun("record")
                         }
-                    }
+                    },
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = if (recording) Icons.Filled.Stop else Icons.Filled.FiberManualRecord,
-                        contentDescription = if (recording) "Berhenti merekam" else "Rekam pesan suara"
+                        contentDescription = if (recording) "Berhenti merekam" else "Rekam pesan suara",
+                        modifier = Modifier.size(20.dp)
                     )
                 }
                 FilledIconButton(
@@ -473,6 +643,7 @@ fun ChatScreen(container: AppContainer) {
                         }
                     },
                     enabled = input.isNotBlank() && !sending,
+                    modifier = Modifier.size(40.dp),
                     colors = IconButtonDefaults.filledIconButtonColors(
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary
@@ -480,7 +651,8 @@ fun ChatScreen(container: AppContainer) {
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Send,
-                        contentDescription = "Kirim"
+                        contentDescription = "Kirim",
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -489,80 +661,113 @@ fun ChatScreen(container: AppContainer) {
 }
 
 @Composable
-private fun AutoModeBannerBox() {
-    Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-        AutoModeBanner()
+private fun AutoModeBannerBox(onDismiss: () -> Unit) {
+    Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+        AutoModeBanner(onDismiss = onDismiss)
     }
 }
 
 @Composable
-private fun MessageBubble(message: ChatMessage) {
+private fun MessageBubble(
+    message: ChatMessage,
+    isPinned: Boolean,
+    onCopy: () -> Unit,
+    onTogglePin: () -> Unit
+) {
     val isUser = message.role.toString().equals("user", ignoreCase = true)
+    // Tekan lama bubble: menu Salin pesan / Pin pesan (ala Telegram).
+    var menuExpanded by remember { mutableStateOf(false) }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
     ) {
-        Card(
-            modifier = Modifier.widthIn(max = 320.dp),
-            shape = RoundedCornerShape(
-                topStart = 18.dp,
-                topEnd = 18.dp,
-                bottomStart = if (isUser) 18.dp else 4.dp,
-                bottomEnd = if (isUser) 4.dp else 18.dp
-            ),
-            colors = CardDefaults.cardColors(
-                containerColor = if (isUser) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.surfaceVariant
-                }
-            ),
-            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                if (message.senderName.isNotBlank()) {
+        Box {
+            Card(
+                modifier = Modifier
+                    .widthIn(max = 320.dp)
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClick = { menuExpanded = true }
+                    ),
+                shape = RoundedCornerShape(
+                    topStart = 18.dp,
+                    topEnd = 18.dp,
+                    bottomStart = if (isUser) 18.dp else 4.dp,
+                    bottomEnd = if (isUser) 4.dp else 18.dp
+                ),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isUser) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    }
+                ),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    if (message.senderName.isNotBlank()) {
+                        Text(
+                            text = message.senderName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isUser) {
+                                MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            }
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                    }
+                    if (message.audioPath.isNotBlank()) {
+                        VoiceBubbleRow(
+                            message.audioPath,
+                            contentColor = if (isUser) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    } else {
+                        // Bubble Markdown: kode + tabel + salin (tekan lama / tombol).
+                        MarkdownMessage(
+                            text = message.text,
+                            textColor = if (isUser) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = message.senderName,
+                        text = formatTime(message.time),
                         style = MaterialTheme.typography.labelSmall,
                         color = if (isUser) {
-                            MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
+                            MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
                         } else {
-                            MaterialTheme.colorScheme.primary
-                        }
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                }
-                if (message.audioPath.isNotBlank()) {
-                    VoiceBubbleRow(
-                        message.audioPath,
-                        contentColor = if (isUser) {
-                            MaterialTheme.colorScheme.onPrimary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                    )
-                } else {
-                    Text(
-                        text = message.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (isUser) {
-                            MaterialTheme.colorScheme.onPrimary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                        },
+                        modifier = Modifier.align(Alignment.End)
                     )
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = formatTime(message.time),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (isUser) {
-                        MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
-                    },
-                    modifier = Modifier.align(Alignment.End)
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false }
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Salin pesan") },
+                    onClick = {
+                        menuExpanded = false
+                        onCopy()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text(if (isPinned) "Lepas pin" else "Pin pesan") },
+                    onClick = {
+                        menuExpanded = false
+                        onTogglePin()
+                    }
                 )
             }
         }
@@ -641,4 +846,71 @@ private fun formatTime(raw: Any?): String = when (raw) {
     is Long -> SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(raw))
     is Number -> SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(raw.toLong()))
     else -> raw.toString()
+}
+
+// ---------------------------------------------------------------- pemisah tanggal
+// Beranda chat ala grup WhatsApp: tiap ganti hari disisipi pil tanggal —
+// "Hari ini", "Kemarin", atau tanggal ("3 Desember 2026"). Jam tiap pesan
+// tetap tampil di bubble-nya (formatTime di atas).
+private sealed interface ChatListItem {
+    data class DateSeparator(val label: String) : ChatListItem
+    data class MessageItem(val message: ChatMessage) : ChatListItem
+}
+
+private fun buildChatItems(messages: List<ChatMessage>): List<ChatListItem> {
+    val out = ArrayList<ChatListItem>(messages.size + 4)
+    var prevDay: String? = null
+    for (m in messages) {
+        // Pesan tanpa waktu (time 0, dari riwayat lama) dikelompokkan sendiri
+        // di bawah pil "Pesan lama", bukan dicampur ke hari lain.
+        val day = if (m.time <= 0L) "unknown" else dayKey(m.time)
+        if (day != prevDay) {
+            val label = if (day == "unknown") "Pesan lama" else dateSeparatorLabel(m.time)
+            out.add(ChatListItem.DateSeparator(label))
+            prevDay = day
+        }
+        out.add(ChatListItem.MessageItem(m))
+    }
+    return out
+}
+
+private fun dayKey(time: Long): String =
+    SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(time))
+
+private fun isSameDay(a: Long, b: Long): Boolean {
+    val ca = Calendar.getInstance().apply { timeInMillis = a }
+    val cb = Calendar.getInstance().apply { timeInMillis = b }
+    return ca.get(Calendar.YEAR) == cb.get(Calendar.YEAR) &&
+        ca.get(Calendar.DAY_OF_YEAR) == cb.get(Calendar.DAY_OF_YEAR)
+}
+
+private fun dateSeparatorLabel(time: Long): String {
+    if (time <= 0L) return "Hari ini"
+    val now = Calendar.getInstance()
+    if (isSameDay(time, now.timeInMillis)) return "Hari ini"
+    now.add(Calendar.DAY_OF_YEAR, -1)
+    if (isSameDay(time, now.timeInMillis)) return "Kemarin"
+    return SimpleDateFormat("d MMMM yyyy", Locale("id", "ID")).format(Date(time))
+}
+
+/** Pil tanggal kecil di tengah daftar pesan, ala WhatsApp. */
+@Composable
+private fun DateSeparatorChip(label: String) {
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shadowElevation = 1.dp
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+        }
+    }
 }
