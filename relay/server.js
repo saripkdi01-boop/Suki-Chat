@@ -560,7 +560,8 @@ async function autoChatRound() {
       const prompt = `Ronde obrolan Suki Office — topik: "${topic}".${context}\n\nJawab dengan SATU baris singkat (1-2 kalimat) sebagai ${agent.name}, menanggapi topik dan obrolan di atas. Jangan mengulang kalimat agen lain.`;
       try {
         const reply = await askBrain(agent, prompt);
-        const line = String(reply || '').replace(/\s+/g, ' ').trim();
+        // Satu baris singkat: rapatkan spasi dan batasi 500 karakter.
+        const line = String(reply || '').replace(/\s+/g, ' ').trim().slice(0, 500);
         if (!line) continue;
         said.push({ name: agent.name, text: line });
         broadcast({ type: 'agent_message', agentId: agent.id, text: line, messageId: `auto-chat-${roundId}-${i}` });
