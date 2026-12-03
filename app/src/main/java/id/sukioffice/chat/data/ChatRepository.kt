@@ -17,7 +17,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-data class ChatMessage(val role: String, val text: String, val time: Long, val senderName: String = "", val audioPath: String = "")
+data class ChatMessage(
+    val role: String,
+    val text: String,
+    val time: Long,
+    val senderName: String = "",
+    val audioPath: String = "",
+    // URL gambar lampiran agen (dari field imageUrl agent_message relay).
+    val imageUrl: String = ""
+)
 
 class ChatRepository(
     private val context: Context,
@@ -75,7 +83,15 @@ class ChatRepository(
                                 // tiba membatalkan timeout 60 detik.
                                 if (msg.replyTo.isNotBlank()) pendingRelay.remove(msg.replyTo)
                                 if (seenMessageIds.size > 500) seenMessageIds.clear()
-                                append(ChatMessage("assistant", msg.text, System.currentTimeMillis(), name))
+                                append(
+                                    ChatMessage(
+                                        "assistant",
+                                        msg.text,
+                                        System.currentTimeMillis(),
+                                        name,
+                                        imageUrl = msg.imageUrl
+                                    )
+                                )
                             }
                         }
                     }
@@ -249,7 +265,7 @@ class ChatRepository(
     private fun serialize(list: List<ChatMessage>): String {
         val array = JSONArray()
         list.forEach { m ->
-            array.put(JSONObject().put("role", m.role).put("text", m.text).put("time", m.time).put("sender", m.senderName).put("audio", m.audioPath))
+            array.put(JSONObject().put("role", m.role).put("text", m.text).put("time", m.time).put("sender", m.senderName).put("audio", m.audioPath).put("image", m.imageUrl))
         }
         return array.toString()
     }
@@ -263,7 +279,8 @@ class ChatRepository(
                     text = o.optString("text"),
                     time = o.optLong("time", 0L),
                     senderName = o.optString("sender", ""),
-                    audioPath = o.optString("audio", "")
+                    audioPath = o.optString("audio", ""),
+                    imageUrl = o.optString("image", "")
                 )
             }
         }.takeLast(100)
