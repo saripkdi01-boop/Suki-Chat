@@ -95,6 +95,16 @@ class RelayClient {
         return ws.send(payload)
     }
 
+    /** Hidupkan/matikan obrolan otomatis antar agen di relay. False bila socket belum terhubung. */
+    fun sendAutoChat(enabled: Boolean): Boolean {
+        val ws = socket ?: return false
+        val payload = JSONObject()
+            .put("type", "auto_chat")
+            .put("enabled", enabled)
+            .toString()
+        return ws.send(payload)
+    }
+
     private fun openSocket() {
         if (!wantConnection) return
         _state.value = RelayState.Connecting
