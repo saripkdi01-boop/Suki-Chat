@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tema Activity untuk Compose: seluruh UI digambar oleh Jetpack Compose
+         (SukiChatTheme), tema ini hanya mengatur jendela sistem. -->
+    <style name="Theme.SukiChat" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>
