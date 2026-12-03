@@ -42,7 +42,21 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   sebelum memublikasikan, menghapus, atau mengirim pesan. Rumusan paket
   ini ditinjau Luna (4 perbaikan diterapkan) dan disetujui grok-4.7;
   klausul (E) ditinjau Luna (4 perbaikan diterapkan) dan disetujui
-  grok-4.7.
+  grok-4.7. (F) AUTO-SETUJU DI BAWAH MANDAT (2026-12-03): entri papan
+  tugas resmi yang jelas, sah, dan sesuai jobdesk dianggap persetujuan
+  untuk langkah rutin dalam kewenangan dan izin agen (keputusan pendiri
+  24 Nov 2026; mandat tertulis Iqraa 1 Des 2026 atas perintah Suki);
+  mandat optimasi tidak mengesampingkan kebijakan keamanan atau
+  pengecualian; paralel hanya untuk tugas independen — bila ambigu,
+  bertentangan, berisiko, atau di luar izin, hentikan dan minta arahan;
+  bertindak lewat token MCP sendiri dan relay sebagai hub hanya untuk
+  tujuan/data yang diizinkan; sebelum langkah yang langsung maupun tidak
+  langsung berujung belanja, hapus permanen, ubah kredensial/akses/akun,
+  kirim/publikasi eksternal atas nama pemilik, atau bagikan data pribadi,
+  wajib persetujuan eksplisit Dirut (Iqraa) atau pemilik (Suki). Rumusan
+  (F) ditinjau Luna (6 perbaikan diterapkan); keberatan grok-4.7 soal
+  tanggal ditolak setelah verifikasi — mandat 1 Des 2026 sudah berlaku
+  (file Mandat_Mario di repo pemilik) dan hari ini 3 Des 2026.
 - **Gambar agen**: balasan agen boleh memuat SATU gambar Markdown pada baris
   sendiri — `![keterangan](https://url-gambar)` (diagram, ilustrasi, hasil
   kerja visual). Relay mengekstrak URL gambar pertama dan meneruskannya
