@@ -27,7 +27,11 @@ const MCP_BASE_URL = (process.env.MCP_BASE_URL || 'https://mcp-kantor-suki.verce
 const MCP_FEED_URL = (process.env.MCP_FEED_URL || MCP_BASE_URL.replace(/\/mcp$/, '')).replace(/\/$/, '') + '/feed';
 const MCP_TOKEN = process.env.MCP_TOKEN || '';
 const AUTO_MODE_INTERVAL_MS = Number(process.env.AUTO_MODE_INTERVAL_MS || 600000);
+// v2.2.1: AUTO_CHAT_INTERVAL_MS TIDAK LAGI DIPAKAI — loop obrolan kini
+// terus-menerus (ronde berikutnya dijadwalkan begitu ronde selesai, jeda
+// AUTO_CHAT_GAP_MS). Variabel dipertahankan supaya .env lama tidak error.
 const AUTO_CHAT_INTERVAL_MS = Number(process.env.AUTO_CHAT_INTERVAL_MS || 300000);
+const AUTO_CHAT_GAP_MS = Number(process.env.AUTO_CHAT_GAP_MS || 5000);
 const BRAIN_MODE = (process.env.BRAIN_MODE || 'direct').toLowerCase();
 const JEROUTER_CLIENT_PY = '/home/hatch/workspace/custom-connectors/custom.jerouter/bin/client.py';
 
@@ -421,6 +425,9 @@ wss.on('connection', (ws) => {
       case 'auto_chat':
         autoChatEnabled = msg.enabled !== false;
         console.log(`[relay] Obrolan otomatis ${autoChatEnabled ? 'dihidupkan' : 'dimatikan'} oleh aplikasi`);
+        // Dihidupkan lagi: mulai rantai ronde (langsung; kalau ada timer
+        // tertunda, scheduleAutoChatRound menggantikannya).
+        if (autoChatEnabled) scheduleAutoChatRound(0);
         break;
       case 'ping':
         send(ws, { type: 'pong' });
@@ -495,16 +502,20 @@ setInterval(() => {
 }, AUTO_MODE_INTERVAL_MS);
 
 // ---------------------------------------------------------------- Obrolan otomatis
-// Tiap AUTO_CHAT_INTERVAL_MS: satu ronde obrolan antar agen. Topik diambil
-// dari feed papan terbaru (tugas/pengumuman); bila feed kosong, pakai topik
-// default bergilir. Tiga agen bicara, masing-masing SATU baris singkat
-// (1-2 kalimat), tiap baris di-broadcast ke semua aplikasi yang terhubung
-// sebagai agent_message dengan messageId "auto-chat-<ronde>-<giliran>".
+// TERUS-MENERUS (v2.2.1): begitu satu ronde obrolan selesai, ronde
+// berikutnya langsung dijadwalkan setelah jeda singkat AUTO_CHAT_GAP_MS
+// (default 5 detik) — tanpa timer 5 menit. Topik bergilir: feed papan
+// terbaru yang belum dipakai di 4 ronde terakhir; bila tidak ada, putar
+// 4 topik default bergilir. Tiga agen bicara, masing-masing SATU baris
+// singkat (1-2 kalimat), tiap baris di-broadcast ke semua aplikasi yang
+// terhubung sebagai agent_message dengan messageId "auto-chat-<ronde>-<giliran>".
 // Satu ronde dalam satu waktu; gagal panggil otak = warning di log, ronde
 // lanjut ke agen berikutnya (tanpa retry beruntun, tanpa crash).
 // Obrolan otomatis TIDAK menulis ke papan (bukan lapor_aktivitas) supaya
 // papan tidak dibanjiri obrolan. Aplikasi bisa mematikan/menghidupkan
 // loop dengan pesan {"type":"auto_chat","enabled":bool} (default hidup).
+// CATATAN: obrolan terus-menerus berarti panggilan model ke Jerouter juga
+// jalan terus (tiap ronde ~3 panggilan).
 const AUTO_CHAT_DEFAULT_TOPICS = [
   'progres Suki Office minggu ini: apa yang sudah selesai dan apa yang masih tertunda?',
   'ide konten baru untuk Suki Apps minggu depan?',
@@ -516,14 +527,39 @@ let autoChatEnabled = true;
 let autoChatRunning = false;
 let autoChatCursor = 0;
 let autoChatTopicCursor = 0;
+// Kunci topik 4 ronde terakhir — topik yang sama tidak dipakai berulang.
+const recentTopicKeys = [];
+function noteTopicKey(key) {
+  recentTopicKeys.push(key);
+  while (recentTopicKeys.length > 4) recentTopicKeys.shift();
+}
 
 function pickAutoChatTopic(feed) {
-  const fresh = (feed || []).find((it) => String(it.title || it.body || '').trim());
-  if (fresh) {
-    return { topic: String(fresh.title || fresh.body).slice(0, 200), ownerId: fresh.agentId || '' };
+  // Feed terbaru yang belum dipakai di 4 ronde terakhir (putar semua item
+  // feed, bukan hanya yang pertama, supaya topik bergilir).
+  for (const it of feed || []) {
+    const text = String(it.title || it.body || '').trim();
+    if (!text) continue;
+    const key = `feed:${text.slice(0, 120)}`;
+    if (recentTopicKeys.includes(key)) continue;
+    noteTopicKey(key);
+    return { topic: text.slice(0, 200), ownerId: it.agentId || '' };
   }
+  // Tidak ada item feed baru — putar 4 topik default bergilir.
+  for (let n = 0; n < AUTO_CHAT_DEFAULT_TOPICS.length; n += 1) {
+    const topic = AUTO_CHAT_DEFAULT_TOPICS[autoChatTopicCursor % AUTO_CHAT_DEFAULT_TOPICS.length];
+    autoChatTopicCursor += 1;
+    const key = `default:${topic}`;
+    if (!recentTopicKeys.includes(key)) {
+      noteTopicKey(key);
+      return { topic, ownerId: '' };
+    }
+  }
+  // Semua topik sudah dipakai di 4 ronde terakhir — pakai topik default
+  // berikutnya apa adanya (tidak ada pilihan lain).
   const topic = AUTO_CHAT_DEFAULT_TOPICS[autoChatTopicCursor % AUTO_CHAT_DEFAULT_TOPICS.length];
   autoChatTopicCursor += 1;
+  noteTopicKey(`default:${topic}`);
   return { topic, ownerId: '' };
 }
 
@@ -576,19 +612,33 @@ async function autoChatRound() {
   }
 }
 
-setInterval(() => {
-  autoChatRound().catch((e) => console.warn(`[relay] obrolan otomatis error: ${e.message}`));
-}, AUTO_CHAT_INTERVAL_MS);
+// Penjadwal rantai terus-menerus: satu timer dalam satu waktu; ronde
+// berikutnya dijadwalkan begitu ronde sebelumnya selesai. Memanggil lagi
+// saat timer sudah tertunda hanya menggantikan timer lama (idempotent).
+let autoChatTimer = null;
+
+function scheduleAutoChatRound(delayMs) {
+  if (autoChatTimer) clearTimeout(autoChatTimer);
+  autoChatTimer = setTimeout(async () => {
+    autoChatTimer = null;
+    try {
+      await autoChatRound();
+    } catch (e) {
+      console.warn(`[relay] obrolan otomatis error: ${e.message}`);
+    }
+    // Ronde berikutnya hanya bila loop masih hidup (bisa dimatikan aplikasi
+    // lewat pesan auto_chat saat ronde/timer sedang berjalan).
+    if (autoChatEnabled) scheduleAutoChatRound(AUTO_CHAT_GAP_MS);
+  }, delayMs);
+}
 
 // Ronde pertama tak lama setelah start, supaya pemilik langsung melihat
 // obrolan begitu aplikasi terhubung.
-setTimeout(() => {
-  autoChatRound().catch((e) => console.warn(`[relay] obrolan otomatis error: ${e.message}`));
-}, 30000);
+scheduleAutoChatRound(30000);
 
 server.listen(PORT, () => {
   console.log(`[relay] suki-relay v${VERSION} jalan di port ${PORT} (brain=${BRAIN_MODE}, model=${JEROUTER_MODEL}, agen=${AGENTS.length})`);
-  console.log(`[relay] Obrolan otomatis tiap ${AUTO_CHAT_INTERVAL_MS} ms (default hidup; aplikasi bisa mematikan via auto_chat).`);
+  console.log(`[relay] Obrolan otomatis TERUS-MENERUS, jeda ${AUTO_CHAT_GAP_MS} ms antar ronde (default hidup; aplikasi bisa mematikan via auto_chat).`);
   if (BRAIN_MODE === 'local-client') {
     console.log('[relay] BRAIN_MODE=local-client — KHUSUS UJI LOKAL, bukan produksi.');
   }
