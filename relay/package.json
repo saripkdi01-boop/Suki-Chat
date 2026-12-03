@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"Suki Relay — service WebSocket always-on yang membuat 19 agen Suki Office benar-benar hidup di aplikasi Suki Chat.","engines":{"node":">=18"},"main":"server.js","name":"suki-relay","scripts":{"start":"node server.js","test":"node smoke-test.js"},"version":"1.0.0"}
