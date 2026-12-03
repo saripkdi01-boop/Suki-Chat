@@ -41,7 +41,8 @@ import java.util.concurrent.TimeUnit
 /**
  * Gambar dari URL di dalam bubble chat (tanpa dependensi baru — OkHttp
  * sudah dipakai aplikasi untuk Jerouter + relay). Di-cache di memori
- * (maks 20 gambar) supaya scroll tidak mengunduh ulang.
+ * (maks 10 gambar, sisi maks 1600px) supaya scroll tidak mengunduh ulang
+ * dan memori tetap aman (grok-4.7: 20 bitmap 2048px bisa ~300MB).
  */
 private object ImageCache {
     private val client = OkHttpClient.Builder()
@@ -49,10 +50,10 @@ private object ImageCache {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private val cache = object : LinkedHashMap<String, ImageBitmap>(20, 0.75f, true) {
+    private val cache = object : LinkedHashMap<String, ImageBitmap>(10, 0.75f, true) {
         override fun removeEldestEntry(
             eldest: MutableMap.MutableEntry<String, ImageBitmap>?
-        ): Boolean = size > 20
+        ): Boolean = size > 10
     }
 
     @Synchronized
@@ -70,13 +71,13 @@ private object ImageCache {
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) return null
             val bytes = response.body?.bytes() ?: return null
-            // Batasi ukuran decode (sisi maks 2048) supaya gambar besar
+            // Batasi ukuran decode (sisi maks 1600) supaya gambar besar
             // tidak menghabiskan memori saat decode.
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             var sample = 1
-            while ((bounds.outWidth / sample) > 2048 ||
-                (bounds.outHeight / sample) > 2048
+            while ((bounds.outWidth / sample) > 1600 ||
+                (bounds.outHeight / sample) > 1600
             ) sample *= 2
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
