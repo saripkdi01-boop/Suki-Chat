@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -37,6 +38,10 @@ class ChatRepository(
     private val file = File(context.filesDir, "chat_history.json")
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
+    // Draf jawaban yang sedang di-stream dari relay (per messageId) — tampil
+    // sebagai bubble "mengetik" sampai balasan penuh tiba.
+    private val _streaming = MutableStateFlow<Map<String, ChatMessage>>(emptyMap())
+    val streaming: StateFlow<Map<String, ChatMessage>> = _streaming.asStateFlow()
     // Pesan yang di-pin (ala Telegram): disimpan terpisah supaya tetap ada
     // walau riwayat dibersihkan.
     private val pinnedFile = File(context.filesDir, "pinned_messages.json")
@@ -55,6 +60,7 @@ class ChatRepository(
 
     init {
         scope.launch {
+            // 1. Muat riwayat + pin lokal dulu (sebelum minta apa pun ke relay).
             if (file.exists()) {
                 runCatching { deserialize(file.readText()) }
                     .onSuccess { _messages.value = it }
@@ -63,12 +69,67 @@ class ChatRepository(
                 runCatching { deserialize(pinnedFile.readText()) }
                     .onSuccess { _pinned.value = it }
             }
+            // 2. Bila riwayat lokal kosong (mis. setelah install ulang),
+            //    minta riwayat permanen dari database relay saat terhubung.
+            var historyRequested = false
+            relayClient.state.collect { state ->
+                if (state is RelayState.Connected && !historyRequested &&
+                    _messages.value.isEmpty()
+                ) {
+                    historyRequested = true
+                    relayClient.sendHistoryRequest(100)
+                }
+            }
+        }
+        // Riwayat permanen dari relay: pulihkan bila lokal masih kosong.
+        scope.launch {
+            relayClient.incomingHistory.collect { rows ->
+                if (_messages.value.isEmpty() && rows.isNotEmpty()) {
+                    _messages.value = rows.takeLast(100)
+                    save()
+                }
+            }
+        }
+        // Pin permanen dari relay: relay menang bila ada; bila relay kosong,
+        // unggah pin lokal supaya tersimpan di server.
+        scope.launch {
+            relayClient.incomingPins.collect { pins ->
+                if (pins.isEmpty()) {
+                    _pinned.value.forEach { relayClient.sendPin(it) }
+                } else {
+                    val merged = (pins + _pinned.value)
+                        .distinctBy { Triple(it.time, it.text, it.senderName) }
+                        .takeLast(20)
+                    if (merged != _pinned.value) {
+                        _pinned.value = merged
+                        savePinned()
+                    }
+                }
+            }
         }
         // Balasan agen yang datang lewat relay (asinkron) masuk ke riwayat.
         scope.launch {
             relayClient.incoming.collect { msg ->
                 when (msg.type) {
+                    "agent_message_chunk" -> {
+                        if (msg.chunk.isNotBlank()) {
+                            val name = AgentRegistry.agents.find { it.id == msg.agentId }?.name.orEmpty()
+                            // update {} atomik (grok-4.7): baca + tulis dalam
+                            // satu CAS loop, supaya chunk tidak hilang bila
+                            // timeout 60 detik menghapus draf di saat bersamaan.
+                            _streaming.update { current ->
+                                val prev = current[msg.messageId]
+                                val updated = if (prev != null) {
+                                    prev.copy(text = prev.text + msg.chunk)
+                                } else {
+                                    ChatMessage("assistant", msg.chunk, System.currentTimeMillis(), name)
+                                }
+                                current + (msg.messageId to updated)
+                            }
+                        }
+                    }
                     "agent_message" -> {
+                        _streaming.update { it - msg.messageId }
                         if (msg.text.isNotBlank()) {
                             val name = AgentRegistry.agents.find { it.id == msg.agentId }?.name.orEmpty()
                             // Satu set dedup untuk SEMUA agent_message (balasan ke
@@ -96,6 +157,7 @@ class ChatRepository(
                         }
                     }
                     "error" -> {
+                        _streaming.update { it - msg.messageId }
                         if (pendingRelay.remove(msg.messageId)) {
                             append(
                                 ChatMessage(
@@ -125,6 +187,7 @@ class ChatRepository(
                 scope.launch {
                     delay(60_000L)
                     if (pendingRelay.remove(messageId)) {
+                        _streaming.update { it - messageId }
                         append(
                             ChatMessage(
                                 "assistant",
@@ -180,6 +243,7 @@ class ChatRepository(
                 scope.launch {
                     delay(60_000L)
                     if (pendingRelay.remove(messageId)) {
+                        _streaming.update { it - messageId }
                         append(
                             ChatMessage(
                                 "assistant",
@@ -222,11 +286,14 @@ class ChatRepository(
         if (isPinned(message)) return
         _pinned.value = (_pinned.value + message).takeLast(20)
         savePinned()
+        // Teruskan ke relay supaya pin tersimpan permanen di server.
+        relayClient.sendPin(message)
     }
 
     fun unpinMessage(message: ChatMessage) {
         _pinned.value = _pinned.value.filterNot { sameMessage(it, message) }
         savePinned()
+        relayClient.sendUnpin(message)
     }
 
     private fun savePinned() {
