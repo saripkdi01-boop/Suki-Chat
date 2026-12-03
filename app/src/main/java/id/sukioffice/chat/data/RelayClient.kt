@@ -25,13 +25,16 @@ import java.util.concurrent.TimeUnit
  * Untuk "agent_message", [agentId]/[text]/[messageId] terisi; untuk tipe lain
  * bisa kosong dan [type]-lah yang dibaca. [replyTo] hanya terisi pada
  * balasan mode "Semua agen": ID permintaan chat_all yang dijawab pesan ini.
+ * [imageUrl] terisi bila balasan agen memuat gambar Markdown
+ * `![ket](url)` — relay mengekstrak URL gambar pertamanya.
  */
 data class RelayMessage(
     val agentId: String,
     val text: String,
     val messageId: String,
     val type: String,
-    val replyTo: String = ""
+    val replyTo: String = "",
+    val imageUrl: String = ""
 )
 
 sealed interface RelayState {
@@ -138,7 +141,8 @@ class RelayClient {
                         text = obj.optString("text"),
                         messageId = obj.optString("messageId"),
                         type = type,
-                        replyTo = obj.optString("replyTo")
+                        replyTo = obj.optString("replyTo"),
+                        imageUrl = obj.optString("imageUrl")
                     )
                     _incoming.tryEmit(msg)
                     // "error" dari relay HANYA berarti satu pesan gagal (mis. otak
