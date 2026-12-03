@@ -17,7 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-data class ChatMessage(val role: String, val text: String, val time: Long)
+data class ChatMessage(val role: String, val text: String, val time: Long, val senderName: String = "")
 
 class ChatRepository(
     private val context: Context,
@@ -48,7 +48,8 @@ class ChatRepository(
                 when (msg.type) {
                     "agent_message" -> {
                         if (pendingRelay.remove(msg.messageId) && msg.text.isNotBlank()) {
-                            append(ChatMessage("assistant", msg.text, System.currentTimeMillis()))
+                            val name = AgentRegistry.agents.find { it.id == msg.agentId }?.name.orEmpty()
+                            append(ChatMessage("assistant", msg.text, System.currentTimeMillis(), name))
                         }
                     }
                     "error" -> {
@@ -67,22 +68,24 @@ class ChatRepository(
         }
     }
 
-    suspend fun send(userText: String): Result<Unit> {
+    suspend fun send(userText: String, agentId: String = "mario"): Result<Unit> {
+        val agent = AgentRegistry.agents.find { it.id == agentId }
+            ?: AgentRegistry.agents.first { it.id == "mario" }
         append(ChatMessage("user", userText, System.currentTimeMillis()))
-        // Jalur 1 — relay terhubung: pesan diteruskan ke Mario lewat relay,
-        // balasan masuk lewat kolektor incoming dan ditambahkan saat tiba.
-        // (API key Jerouter dipegang relay di server, bukan aplikasi.)
+        // Jalur 1 — relay terhubung: pesan diteruskan ke agen yang dipilih
+        // lewat relay, balasan masuk lewat kolektor incoming dan ditambahkan
+        // saat tiba. (API key Jerouter dipegang relay di server, bukan aplikasi.)
         if (relayClient.state.value is RelayState.Connected) {
             val messageId = "m-${System.currentTimeMillis()}"
             pendingRelay.add(messageId)
-            if (relayClient.sendChat("mario", userText, messageId)) {
+            if (relayClient.sendChat(agent.id, userText, messageId)) {
                 scope.launch {
                     delay(60_000L)
                     if (pendingRelay.remove(messageId)) {
                         append(
                             ChatMessage(
                                 "assistant",
-                                "Maaf, relay tidak menjawab dalam 60 detik. " +
+                                "Maaf, ${agent.name} tidak menjawab dalam 60 detik. " +
                                     "Coba lagi, atau putuskan relay di Pengaturan.",
                                 System.currentTimeMillis()
                             )
@@ -110,9 +113,9 @@ class ChatRepository(
         val model = store.selectedModel.first()
         val history = _messages.value.map { it.role to it.text }
         val result = JerouterClient(baseUrl, apiKey)
-            .chat(model, systemPrompt(), history, 1500)
+            .chat(model, systemPrompt(agent), history, 1500)
         result
-            .onSuccess { append(ChatMessage("assistant", it, System.currentTimeMillis())) }
+            .onSuccess { append(ChatMessage("assistant", it, System.currentTimeMillis(), agent.name)) }
             .onFailure {
                 val reason = it.message ?: it.javaClass.simpleName
                 append(ChatMessage("assistant", "Maaf, gagal menghubungi model: $reason", System.currentTimeMillis()))
@@ -125,12 +128,8 @@ class ChatRepository(
         save()
     }
 
-    private suspend fun systemPrompt(): String {
-        val states = store.allAgentStates.first()
-        val personas = AgentRegistry.agents
-            .filter { states[it.id] == true }
-            .joinToString("; ") { it.persona }
-        return "Kamu Mario, kepala desainer Suki Office. Persona agen aktif: $personas Jawab singkat berbahasa Indonesia."
+    private fun systemPrompt(agent: Agent): String {
+        return "Kamu adalah ${agent.name}, ${agent.role} di Suki Office. ${agent.persona} Jawab singkat berbahasa Indonesia."
     }
 
     private fun append(message: ChatMessage) {
@@ -149,7 +148,7 @@ class ChatRepository(
     private fun serialize(list: List<ChatMessage>): String {
         val array = JSONArray()
         list.forEach { m ->
-            array.put(JSONObject().put("role", m.role).put("text", m.text).put("time", m.time))
+            array.put(JSONObject().put("role", m.role).put("text", m.text).put("time", m.time).put("sender", m.senderName))
         }
         return array.toString()
     }
@@ -161,7 +160,8 @@ class ChatRepository(
                 ChatMessage(
                     role = o.optString("role", "user"),
                     text = o.optString("text"),
-                    time = o.optLong("time", 0L)
+                    time = o.optLong("time", 0L),
+                    senderName = o.optString("sender", "")
                 )
             }
         }.takeLast(100)
