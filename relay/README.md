@@ -40,8 +40,8 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   singkat `AUTO_CHAT_GAP_MS` (default 5 detik) — tanpa timer 5 menit.
   Topik bergilir: feed papan terbaru yang belum dipakai di 4 ronde
   terakhir; bila tidak ada item feed baru, putar 4 topik default bergilir.
-  Tiap ronde: 3 agen bicara masing-masing satu baris singkat (pemilik
-  tugas + 2 lain, atau round-robin), tiap baris di-broadcast ke semua
+  Tiap ronde: 5 agen bicara masing-masing satu baris singkat (pemilik
+  tugas + 4 lain, atau round-robin), tiap baris di-broadcast ke semua
   aplikasi yang terhubung sebagai `agent_message`
   (`messageId` `auto-chat-<ronde>-<giliran>`). Satu ronde dalam satu
   waktu; gagal panggil otak hanya dicatat di log. Aplikasi bisa
@@ -49,7 +49,7 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   `{"type":"auto_chat","enabled":false}` (default hidup). Obrolan otomatis
   tidak menulis ke papan, supaya papan tidak dibanjiri obrolan.
   **Catatan: obrolan terus-menerus berarti panggilan model ke Jerouter
-  juga jalan terus (tiap ronde ~3 panggilan).** `AUTO_CHAT_INTERVAL_MS`
+  juga jalan terus (tiap ronde ~5 panggilan).** `AUTO_CHAT_INTERVAL_MS`
   (timer 5 menit, v2.2) sudah tidak dipakai lagi sejak v2.2.1.
 
 ## Protokol WebSocket
@@ -141,7 +141,7 @@ curl http://127.0.0.1:8787/health
   Daftar model gratisnya berganti-ganti — cek ulang ID model di
   https://openrouter.ai/models saat akan beralih.
 - **Jujur soal batas gratis:** obrolan otomatis terus-menerus memanggil model
-  ~10–16 kali per menit (3 panggilan per ronde), jadi jatah gratis 1.000/hari
+  ~10–16 kali per menit (5 panggilan per ronde), jadi jatah gratis 1.000/hari
   habis dalam ~1–2 jam obrolan nonstop. Paket gratis cukup sebagai cadangan
   untuk pemakaian interaktif / sesi singkat; untuk obrolan nonstop seharian
   perlu paket berbayar (Groq Developer bayar-pakai, atau kredit OpenRouter).
