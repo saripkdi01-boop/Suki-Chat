@@ -61,6 +61,10 @@ class ChatRepository(
                             // mengirim pesan "tidak menjawab".
                             if (seenMessageIds.add(msg.messageId)) {
                                 pendingRelay.remove(msg.messageId)
+                                // Balasan mode "Semua agen" membawa replyTo =
+                                // ID permintaan asalnya; balasan pertama yang
+                                // tiba membatalkan timeout 60 detik.
+                                if (msg.replyTo.isNotBlank()) pendingRelay.remove(msg.replyTo)
                                 if (seenMessageIds.size > 500) seenMessageIds.clear()
                                 append(ChatMessage("assistant", msg.text, System.currentTimeMillis(), name))
                             }
@@ -135,6 +139,45 @@ class ChatRepository(
                 append(ChatMessage("assistant", "Maaf, gagal menghubungi model: $reason", System.currentTimeMillis()))
             }
         return result.map { }
+    }
+
+    /** Kirim pesan owner ke SEMUA 19 agen lewat relay (mode "Semua agen").
+     * Balasan tiap agen masuk lewat kolektor incoming sebagai agent_message
+     * (dengan replyTo = ID permintaan ini) dan tampil di feed dengan label
+     * nama. Tanpa relay, mode ini tidak bisa jalan — tidak ada jalur
+     * langsung ke Jerouter untuk 19 agen sekaligus. */
+    suspend fun sendAll(userText: String): Result<Unit> {
+        append(ChatMessage("user", userText, System.currentTimeMillis()))
+        if (relayClient.state.value is RelayState.Connected) {
+            val messageId = "a-${System.currentTimeMillis()}"
+            pendingRelay.add(messageId)
+            if (relayClient.sendChatAll(userText, messageId)) {
+                scope.launch {
+                    delay(60_000L)
+                    if (pendingRelay.remove(messageId)) {
+                        append(
+                            ChatMessage(
+                                "assistant",
+                                "Maaf, tidak ada agen yang menjawab dalam 60 detik. " +
+                                    "Coba lagi, atau putuskan relay di Pengaturan.",
+                                System.currentTimeMillis()
+                            )
+                        )
+                    }
+                }
+                return Result.success(Unit)
+            }
+            pendingRelay.remove(messageId)
+            // sendChatAll gagal (socket putus di tengah jalan) — beri tahu owner.
+        }
+        append(
+            ChatMessage(
+                "assistant",
+                "Maaf, mode Semua agen butuh relay yang terhubung. Periksa RELAY_URL di Pengaturan.",
+                System.currentTimeMillis()
+            )
+        )
+        return Result.failure(IllegalStateException("Relay belum terhubung"))
     }
 
     fun clearHistory() {
