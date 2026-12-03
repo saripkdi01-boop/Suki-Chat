@@ -1,0 +1,17 @@
+[Unit]
+Description=Suki Relay — WebSocket always-on untuk 19 agen Suki Office
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=suki
+WorkingDirectory=/opt/suki-relay
+EnvironmentFile=/opt/suki-relay/.env
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=5
+# Jangan menulis secret di unit ini — semua kredensial lewat EnvironmentFile (.env).
+
+[Install]
+WantedBy=multi-user.target
