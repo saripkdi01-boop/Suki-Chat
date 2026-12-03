@@ -29,6 +29,11 @@ class ChatRepository(
     private val file = File(context.filesDir, "chat_history.json")
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
+    // Pesan yang di-pin (ala Telegram): disimpan terpisah supaya tetap ada
+    // walau riwayat dibersihkan.
+    private val pinnedFile = File(context.filesDir, "pinned_messages.json")
+    private val _pinned = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val pinned: StateFlow<List<ChatMessage>> = _pinned.asStateFlow()
     private var saveJob: Job? = null
 
     // ID pesan yang sedang menunggu balasan lewat relay.
@@ -45,6 +50,10 @@ class ChatRepository(
             if (file.exists()) {
                 runCatching { deserialize(file.readText()) }
                     .onSuccess { _messages.value = it }
+            }
+            if (pinnedFile.exists()) {
+                runCatching { deserialize(pinnedFile.readText()) }
+                    .onSuccess { _pinned.value = it }
             }
         }
         // Balasan agen yang datang lewat relay (asinkron) masuk ke riwayat.
@@ -183,6 +192,31 @@ class ChatRepository(
     fun clearHistory() {
         _messages.value = emptyList()
         save()
+    }
+
+    /** Pin: samakan pesan dari waktu + teks + pengirim (ChatMessage tanpa ID). */
+    private fun sameMessage(a: ChatMessage, b: ChatMessage): Boolean =
+        a.time == b.time && a.text == b.text && a.senderName == b.senderName
+
+    fun isPinned(message: ChatMessage): Boolean =
+        _pinned.value.any { sameMessage(it, message) }
+
+    /** Sematkan pesan ke daftar pin (maks 20, yang lama tetap di bawah). */
+    fun pinMessage(message: ChatMessage) {
+        if (isPinned(message)) return
+        _pinned.value = (_pinned.value + message).takeLast(20)
+        savePinned()
+    }
+
+    fun unpinMessage(message: ChatMessage) {
+        _pinned.value = _pinned.value.filterNot { sameMessage(it, message) }
+        savePinned()
+    }
+
+    private fun savePinned() {
+        scope.launch {
+            runCatching { pinnedFile.writeText(serialize(_pinned.value)) }
+        }
     }
 
     /** Tambah bubble pesan suara owner (audio lokal, bisa diputar). */
