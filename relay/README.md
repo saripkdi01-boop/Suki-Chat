@@ -23,6 +23,12 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   Dimuat saat relay start dan dimasukkan ke system prompt tiap agen
   **setiap kali menjawab**. Ubah entri agen di `rules.json`, lalu restart
   relay supaya berlaku.
+- **Gambar agen**: balasan agen boleh memuat SATU gambar Markdown pada baris
+  sendiri — `![keterangan](https://url-gambar)` (diagram, ilustrasi, hasil
+  kerja visual). Relay mengekstrak URL gambar pertama dan meneruskannya
+  sebagai field `imageUrl` di `agent_message`; aplikasi merendernya sebagai
+  bubble gambar yang bisa diketuk untuk dilihat besar. Teks balasan tetap
+  dikirim utuh; tanpa gambar, field `imageUrl` tidak ada.
 - **Gotong royong**: kalau balasan agen menyatakan kebuntuan ("tidak bisa",
   "buntu", "butuh bantuan", "bukan bidang saya", dst.), relay otomatis
   melibatkan agen lain yang relevan sesuai jobdesk — cocok kata kunci
