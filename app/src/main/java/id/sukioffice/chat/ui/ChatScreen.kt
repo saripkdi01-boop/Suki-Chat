@@ -71,6 +71,7 @@ import id.sukioffice.chat.data.ChatMessage
 import id.sukioffice.chat.data.TtsHelper
 import id.sukioffice.chat.data.VoiceHelper
 import id.sukioffice.chat.ui.components.AutoModeBanner
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -165,9 +166,14 @@ fun ChatScreen(container: AppContainer) {
         recording = false
         if (path != null) {
             container.chatRepository.addVoiceMessage(path)
-            val text = pendingVoiceText.trim()
-            pendingVoiceText = ""
-            if (text.isNotEmpty()) sendVoiceText(text)
+            // stopListening() mengirim hasil akhir STT secara asinkron;
+            // beri jeda singkat supaya hasil yang datang terlambat tetap terkirim.
+            scope.launch {
+                delay(800)
+                val text = pendingVoiceText.trim()
+                pendingVoiceText = ""
+                if (text.isNotEmpty()) sendVoiceText(text)
+            }
         } else {
             Toast.makeText(context, "Rekaman terlalu pendek atau gagal.", Toast.LENGTH_SHORT).show()
         }
@@ -516,8 +522,9 @@ private fun VoiceBubbleRow(audioPath: String, contentColor: Color) {
             } else {
                 val file = File(audioPath)
                 if (file.exists()) {
+                    var mp: MediaPlayer? = null
                     try {
-                        val mp = MediaPlayer().apply {
+                        mp = MediaPlayer().apply {
                             setDataSource(audioPath)
                             setOnCompletionListener {
                                 playing = false
@@ -534,6 +541,11 @@ private fun VoiceBubbleRow(audioPath: String, contentColor: Color) {
                         player = mp
                         playing = true
                     } catch (e: Exception) {
+                        try {
+                            mp?.release()
+                        } catch (e2: Exception) {
+                            // Abaikan.
+                        }
                         Toast.makeText(context, "Tidak bisa memutar pesan suara.", Toast.LENGTH_SHORT).show()
                     }
                 }
