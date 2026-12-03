@@ -79,7 +79,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import id.sukioffice.chat.AppContainer
 import id.sukioffice.chat.data.AgentRegistry
@@ -120,6 +122,15 @@ fun ChatScreen(container: AppContainer) {
     // saat pin diketuk.
     val pinned by container.chatRepository.pinned.collectAsState()
     var pinMenuExpanded by remember { mutableStateOf(false) }
+    // Pemisah tanggal ala WhatsApp ("Hari ini" / "Kemarin" /
+    // "3 Desember 2026") disisipkan tiap ganti hari. todayKey ikut jadi
+    // kunci remember supaya label "Hari ini/Kemarin" tidak basi setelah
+    // tengah malam.
+    val todayKey = dayKey(System.currentTimeMillis())
+    val chatItems = remember(messages, todayKey) { buildChatItems(messages) }
+    // Draf jawaban yang sedang di-stream (messageId -> pesan parsial).
+    val streaming by container.chatRepository.streaming.collectAsState()
+    val streamingEntries = streaming.entries.toList()
     var listening by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
     var ttsEnabled by remember { mutableStateOf(false) }
@@ -240,9 +251,13 @@ fun ChatScreen(container: AppContainer) {
         }
     }
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(messages.size, streaming) {
+        // Gulir ke item terakhir (termasuk bubble streaming dan placeholder
+        // "Belum ada percakapan" bila riwayat kosong).
+        val lastIndex = (if (messages.isEmpty()) 1 else 0) +
+            chatItems.size + streaming.size - 1
+        if (lastIndex >= 0) {
+            listState.animateScrollToItem(lastIndex)
         }
         // TTS: bacakan balasan agen yang baru masuk, bila speaker hidup.
         if (spokenUpTo == -1) {
@@ -359,6 +374,8 @@ fun ChatScreen(container: AppContainer) {
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
                     Icon(
@@ -428,13 +445,7 @@ fun ChatScreen(container: AppContainer) {
                 AutoModeBannerBox(onDismiss = { showAutoBanner = false })
             }
 
-            // Pemisah tanggal ala WhatsApp ("Hari ini" / "Kemarin" /
-            // "3 Desember 2026") disisipkan tiap ganti hari. todayKey ikut
-            // jadi kunci remember supaya label "Hari ini/Kemarin" tidak basi
-            // setelah tengah malam.
-            val todayKey = dayKey(System.currentTimeMillis())
-            val chatItems = remember(messages, todayKey) { buildChatItems(messages) }
-
+            // Daftar pesan: pemisah tanggal + bubble + draf streaming.
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -478,6 +489,19 @@ fun ChatScreen(container: AppContainer) {
                             }
                         )
                     }
+                }
+                // Bubble "mengetik": draf jawaban streaming (belum final).
+                items(streamingEntries, key = { it.key }) { (_, draft) ->
+                    MessageBubble(
+                        message = draft,
+                        isPinned = false,
+                        isStreaming = true,
+                        onCopy = {
+                            clipboard.setText(AnnotatedString(draft.text))
+                            Toast.makeText(context, "Pesan disalin", Toast.LENGTH_SHORT).show()
+                        },
+                        onTogglePin = {}
+                    )
                 }
             }
 
@@ -673,7 +697,8 @@ private fun MessageBubble(
     message: ChatMessage,
     isPinned: Boolean,
     onCopy: () -> Unit,
-    onTogglePin: () -> Unit
+    onTogglePin: () -> Unit,
+    isStreaming: Boolean = false
 ) {
     val isUser = message.role.toString().equals("user", ignoreCase = true)
     // Tekan lama bubble: menu Salin pesan / Pin pesan (ala Telegram).
@@ -760,6 +785,9 @@ private fun MessageBubble(
                     Text(
                         text = formatTime(message.time),
                         style = MaterialTheme.typography.labelSmall,
+                        // Jam minimal 12sp (labelSmall bawaan 11sp) supaya
+                        // tetap terbaca (review UI/UX Luna).
+                        fontSize = 12.sp,
                         color = if (isUser) {
                             MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
                         } else {
@@ -767,6 +795,18 @@ private fun MessageBubble(
                         },
                         modifier = Modifier.align(Alignment.End)
                     )
+                    if (isStreaming) {
+                        Text(
+                            text = "Mengetik...",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isUser) {
+                                MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                            },
+                            modifier = Modifier.align(Alignment.End)
+                        )
+                    }
                 }
             }
             DropdownMenu(
@@ -780,13 +820,16 @@ private fun MessageBubble(
                         onCopy()
                     }
                 )
-                DropdownMenuItem(
-                    text = { Text(if (isPinned) "Lepas pin" else "Pin pesan") },
-                    onClick = {
-                        menuExpanded = false
-                        onTogglePin()
-                    }
-                )
+                // Draf streaming belum final — belum bisa di-pin.
+                if (!isStreaming) {
+                    DropdownMenuItem(
+                        text = { Text(if (isPinned) "Lepas pin" else "Pin pesan") },
+                        onClick = {
+                            menuExpanded = false
+                            onTogglePin()
+                        }
+                    )
+                }
             }
         }
     }
