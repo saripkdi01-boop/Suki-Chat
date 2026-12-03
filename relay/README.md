@@ -1,0 +1,128 @@
+# Suki Relay
+
+Service WebSocket always-on yang membuat 19 agen Suki Office benar-benar
+hidup di aplikasi Suki Chat. Relay adalah **jalur live**-nya; papan MCP Suki
+Office tetap catatan resmi yang asinkron (tugas → laporan) dan relay hanya
+menulis balik ringkasan aktivitas ke papan lewat `lapor_aktivitas`.
+
+**VPS BUKAN prasyarat build.** Relay dibangun dan diuji lokal dulu; host
+(VPS atau mesin lain) dikonfigurasi nanti saat deploy. Relay saja cukup jalan
+di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
+
+## Cara kerja
+
+- Aplikasi terhubung ke relay lewat WebSocket (`ws://<host>:8787`).
+- Setiap pesan chat diteruskan ke **otak agen**: model lewat Jerouter
+  (OpenAI-compatible `POST /v1/chat/completions`), dengan system prompt =
+  persona agen dari `agents.json` + konteks tugas terbuka agen itu dari
+  feed publik papan (`GET https://mcp-kantor-suki.vercel.app/feed`, tanpa auth —
+  feed ada di root server MCP, bukan di bawah `/mcp`).
+- **Handoff**: pesan `{"type":"handoff"}` merutekan tugas ke otak agen lain
+  dan mengembalikan balasannya. Selain itu, `sop.json` berisi rantai SOP:
+  kalau balasan seorang agen mengandung kata pemicu (mis. Ren bilang
+  "render selesai"), relay otomatis meminta agen berikutnya (Salsa) menindaklanjuti
+  **satu langkah saja** — tidak berantai tanpa batas, supaya tidak ada loop
+  agen yang saling memanggil tanpa henti. Rantai eksplisit dari aplikasi
+  (pesan `handoff`) selalu diutamakan.
+- **Tulis-balik**: setelah tiap balasan agen, relay POST `lapor_aktivitas`
+  ke MCP (JSON-RPC). Kalau `MCP_TOKEN` kosong, tulis-balik **dilewati dengan
+  warning di log** — chat tetap jalan.
+- **Heartbeat**: ping WebSocket tiap 30 detik; `agents_status` dikirim saat
+  client terhubung.
+- **Mode Otomatis**: tiap `AUTO_MODE_INTERVAL_MS` (default 10 menit), relay
+  menyapu feed, mencari tugas backlog berumur **>48 jam**, meminta rencana
+  status ke agen pemiliknya, mendorong hasilnya ke semua aplikasi yang
+  terhubung, dan menulis balik via `lapor_aktivitas` (hanya bila token ada).
+  Tugas tanpa tanggal dianggap lama hanya bila judul/isinya mengandung kata
+  "backlog".
+
+## Protokol WebSocket
+
+Aplikasi → Relay:
+
+```json
+{"type": "hello", "role": "app"}
+{"type": "chat", "agentId": "ren", "text": "...", "messageId": "m1"}
+{"type": "handoff", "from": "ren", "to": "salsa", "task": "...", "context": "..."}
+{"type": "ping"}
+```
+
+Relay → Aplikasi:
+
+```json
+{"type": "welcome", "relay": "suki-relay", "version": "1.0.0"}
+{"type": "agent_message", "agentId": "ren", "text": "...", "messageId": "m1"}
+{"type": "agent_typing", "agentId": "ren"}
+{"type": "agents_status", "agents": [{"id": "ren", "state": "online"}]}
+{"type": "error", "message": "..."}
+{"type": "pong"}
+```
+
+Endpoint HTTP: `GET /health` → `{"status":"ok","relay":"suki-relay",...}`.
+
+## Konfigurasi (hanya via environment variable)
+
+| Variabel | Default | Keterangan |
+|---|---|---|
+| `PORT` | `8787` | Port HTTP + WebSocket |
+| `JEROUTER_BASE_URL` | `https://je.jerouter.web.id` | Base URL Jerouter |
+| `JEROUTER_API_KEY` | — | **Wajib di mode direct.** Jangan tulis di repo. |
+| `JEROUTER_MODEL` | `deepseek-unrestricted` | Model otak agen |
+| `MCP_BASE_URL` | `https://mcp-kantor-suki.vercel.app/mcp` | Papan MCP (JSON-RPC) |
+| `MCP_TOKEN` | — | Opsional; tanpa token, tulis-balik dilewati |
+| `AUTO_MODE_INTERVAL_MS` | `600000` | Jeda sapuan Mode Otomatis (ms) |
+| `BRAIN_MODE` | `direct` | `direct` (produksi) atau `local-client` (uji lokal) |
+
+`BRAIN_MODE=local-client` adalah **khusus uji lokal di VM**: pemanggilan
+Jerouter diganti dengan menjalankan `client.py` konektor Jerouter; key tetap
+di dalam surrogate exchange konektor dan tidak pernah muncul di kode/log
+relay. Jangan pakai mode ini di produksi.
+
+## Deploy satu perintah (Ubuntu 2C/4G)
+
+Jalankan di VPS sebagai root (Node 20+, repo sudah berisi folder `relay/`):
+
+```bash
+curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y nodejs git \
+  && git clone <URL_REPO_SUKI_CHAT> /opt/suki-chat \
+  && cp -r /opt/suki-chat/relay /opt/suki-relay \
+  && cd /opt/suki-relay && npm install --no-audit --no-fund \
+  && cp .env.example .env && nano .env \
+  && cp suki-relay.service /etc/systemd/system/ \
+  && systemctl daemon-reload && systemctl enable --now suki-relay
+```
+
+Lalu isi `.env` (khususnya `JEROUTER_API_KEY` dan `MCP_TOKEN`), dan cek:
+
+```bash
+systemctl status suki-relay
+journalctl -u suki-relay -f
+curl http://127.0.0.1:8787/health
+```
+
+Catatan: unit systemd memakai `WorkingDirectory /opt/suki-relay` dan
+`EnvironmentFile /opt/suki-relay/.env`, user `suki` — buat dulu usernya
+(`useradd -m suki`) atau sesuaikan `User=` di `suki-relay.service`.
+Buka port 8787 di firewall VPS bila aplikasi mengakses langsung (atau
+pasang reverse proxy bila ingin wss/HTTPS).
+
+## Uji lokal
+
+```bash
+cd relay
+npm install --no-audit --no-fund
+PORT=8787 BRAIN_MODE=local-client JEROUTER_MODEL=deepseek-unrestricted node server.js
+# terminal lain:
+node smoke-test.js   # npm test
+```
+
+Smoke test mengirim chat ke Ren dan menunggu `agent_message` (timeout 120 dtk).
+
+## File
+
+- `server.js` — server WebSocket + `/health`, otak agen, handoff/SOP, tulis-balik, Mode Otomatis
+- `agents.json` — 19 agen (id, nama, role, persona — disalin dari `Agent.kt` aplikasi)
+- `sop.json` — rantai handoff antar agen + pemicunya
+- `smoke-test.js` — client uji WS (`npm test`)
+- `.env.example` — contoh env (placeholder saja, tanpa secret asli)
+- `suki-relay.service` — unit systemd
