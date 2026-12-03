@@ -22,13 +22,53 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   (arahkan ke agen yang tepat) dan larangan meniru jawaban agen lain.
   Dimuat saat relay start dan dimasukkan ke system prompt tiap agen
   **setiap kali menjawab**. Ubah entri agen di `rules.json`, lalu restart
-  relay supaya berlaku.
+  relay supaya berlaku. Setiap entri diawali satu **paket ATURAN DASAR**
+  yang sama untuk semua agen (2026-12-03, perintah pemilik): jawab hanya
+  dari sumber yang tercantum (jobdesk, papan, riwayat, memori tersedia);
+  DILARANG mengarang status tugas, angka, tanggal, identitas, peran, atau
+  pernyataan agen lain — kalau tidak tahu, katakan tidak tahu; pakai
+  balasan agen lain hanya jika terlihat dalam konteks, dan bila sumber
+  berbeda sebutkan perbedaannya beserta sumbernya; arahkan jawaban pada
+  tujuan kantor yang tertulis, jangan mengasumsikannya. Rumusan paket ini
+  ditinjau Luna (4 perbaikan diterapkan) dan disetujui grok-4.7.
 - **Gambar agen**: balasan agen boleh memuat SATU gambar Markdown pada baris
   sendiri — `![keterangan](https://url-gambar)` (diagram, ilustrasi, hasil
   kerja visual). Relay mengekstrak URL gambar pertama dan meneruskannya
   sebagai field `imageUrl` di `agent_message`; aplikasi merendernya sebagai
   bubble gambar yang bisa diketuk untuk dilihat besar. Teks balasan tetap
   dikirim utuh; tanpa gambar, field `imageUrl` tidak ada.
+- **Streaming**: balasan chat & handoff di-stream dari Jerouter (SSE) —
+  aplikasi menerima `agent_message_chunk` selagi model mengetik dan
+  menampilkan draf jawabannya langsung, tanpa menunggu balasan penuh.
+  Kalau streaming tidak didukung, relay jatuh kembali ke panggilan biasa.
+  Chat semua agen sudah paralel (5 worker); ronde obrolan otomatis tetap
+  berurutan karena tiap agen menanggapi agen sebelumnya.
+- **Bounty make.fun**: kalau pemilik memberi tugas bounty ke Iqraa (pesan
+  mengandung "bounty"/"make.fun"), panel peninjau — strategi, audit,
+  analisa, review kode — memberi saran SECARA PARALEL dari sudut jobdesk
+  masing-masing, lalu Iqraa menyerap semuanya dan memfinalkan hasil
+  terbaik sebagai rencana commit. Panel dipilih BERDASARKAN ROLE dari
+  `agents.json` (bukan ID hardcode), supaya registry bisa tumbuh jadi
+  ratusan agen tanpa ubah kode. Hanya Suki yang mengklaim hadiah dan
+  memegang dompet.
+- **Database permanen (`relay/db.js`, SQLite via sql.js)**: riwayat chat
+  (semua pesan lewat relay), pin, rules tiap agen, dan cermin tugas papan
+  tersimpan di `suki.db` — tidak hilang saat relay restart. sql.js murni
+  JS (WASM), tanpa native build, jadi `npm install` di VPS cukup. Kalau
+  database mati, relay tetap jalan (rules dari file, tanpa riwayat).
+  Protokol: aplikasi minta riwayat dengan pesan `history` (dipakai bila
+  riwayat lokal kosong, mis. setelah install ulang); pin/unpin aplikasi
+  diteruskan ke relay (`pin`/`unpin`); relay mengirim daftar pin saat
+  `hello`. Feed MCP yang gagal diambil digantikan cermin tugas database.
+- **Backup dua lapis (`relay/backup.js`)**: Lapis 1 — bundle harian di
+  `relay/backups/` (`suki.db` + `rules.json` + `export.json` berisi riwayat,
+  pin, tugas, rules; rotasi 7 hari). Lapis 2 — bundle yang sama diunggah ke
+  folder "Suki Chat Backup" di Google Drive akun saripkdi01@gmail.com bila
+  `GOOGLE_DRIVE_CLIENT_ID/SECRET/REFRESH_TOKEN` ada di `.env` (lihat
+  `.env.example` untuk cara mendapatkan refresh token). Dijalankan saat
+  start + tiap 24 jam; aplikasi/agen bisa memicu lewat pesan WS `backup`
+  (balasan `backup_status`). Data aplikasi sudah tercakup karena relay
+  menyimpan semuanya — kecuali file audio voice note yang hanya ada di HP.
 - **Gotong royong**: kalau balasan agen menyatakan kebuntuan ("tidak bisa",
   "buntu", "butuh bantuan", "bukan bidang saya", dst.), relay otomatis
   melibatkan agen lain yang relevan sesuai jobdesk — cocok kata kunci
@@ -95,6 +135,10 @@ Aplikasi → Relay:
 {"type": "chat_all", "text": "...", "messageId": "a1"}
 {"type": "handoff", "from": "ren", "to": "salsa", "task": "...", "context": "..."}
 {"type": "auto_chat", "enabled": true}
+{"type": "history", "limit": 100}
+{"type": "pin", "message": {"senderName": "Ren", "text": "...", "time": 123}}
+{"type": "unpin", "message": {"senderName": "Ren", "text": "...", "time": 123}}
+{"type": "backup"}
 {"type": "ping"}
 ```
 
@@ -104,8 +148,12 @@ Relay → Aplikasi:
 {"type": "welcome", "relay": "suki-relay", "version": "1.0.0"}
 {"type": "agent_message", "agentId": "ren", "text": "...", "messageId": "m1"}
 {"type": "agent_message", "agentId": "ren", "text": "...", "messageId": "chatall-a1-ren", "replyTo": "a1"}
+{"type": "agent_message_chunk", "agentId": "ren", "messageId": "m1", "chunk": "Halo "}
 {"type": "agent_typing", "agentId": "ren"}
 {"type": "agents_status", "agents": [{"id": "ren", "state": "online"}]}
+{"type": "pins", "pins": [{"agentId": "ren", "senderName": "Ren", "text": "...", "imageUrl": "", "time": 123}]}
+{"type": "history", "messages": [{"messageId": "m1", "agentId": "ren", "role": "assistant", "senderName": "Ren", "text": "...", "imageUrl": "", "time": 123}]}
+{"type": "backup_status", "ok": true, "name": "suki-backup-2026-12-03_1900", "drive": "ok"}
 {"type": "error", "message": "..."}
 {"type": "pong"}
 ```
