@@ -51,6 +51,20 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   **Catatan: obrolan terus-menerus berarti panggilan model ke Jerouter
   juga jalan terus (tiap ronde ~5 panggilan).** `AUTO_CHAT_INTERVAL_MS`
   (timer 5 menit, v2.2) sudah tidak dipakai lagi sejak v2.2.1.
+- **Mode chat aplikasi (sejak v2.3)**: layar Chat punya pemilih mode
+  (tersembunyi di balik satu tombol yang menampilkan mode aktif): "Satu
+  agen" (chat 1-on-1 dengan agen yang dipilih, lewat pesan `chat`),
+  "Ronde otomatis" (feed obrolan otomatis seperti di atas; pesan owner
+  tetap dijawab agen yang dipilih), dan "Semua agen" (pesan owner dikirim
+  sebagai `{"type":"chat_all","text":"...","messageId":"a-..."}` — relay
+  meminta balasan singkat (maks 500 karakter) dari SEMUA 19 agen dan
+  me-broadcast tiap balasan SEGERA setelah kembali sebagai
+  `agent_message` dengan `messageId` `chatall-<req>-<agentId>` dan
+  `replyTo` = ID permintaan asal; satu agen gagal = dilewati + warning
+  log; tidak menulis ke papan; bila tidak ada satu pun agen yang
+  menjawab, relay mengirim `{"type":"error","messageId":...}` ke peminta).
+  Switch "Obrolan otomatis" tetap mengirim `auto_chat` untuk
+  menghidupkan/mematikan loop obrolan otomatis.
 
 ## Protokol WebSocket
 
@@ -59,6 +73,7 @@ Aplikasi → Relay:
 ```json
 {"type": "hello", "role": "app"}
 {"type": "chat", "agentId": "ren", "text": "...", "messageId": "m1"}
+{"type": "chat_all", "text": "...", "messageId": "a1"}
 {"type": "handoff", "from": "ren", "to": "salsa", "task": "...", "context": "..."}
 {"type": "auto_chat", "enabled": true}
 {"type": "ping"}
@@ -69,6 +84,7 @@ Relay → Aplikasi:
 ```json
 {"type": "welcome", "relay": "suki-relay", "version": "1.0.0"}
 {"type": "agent_message", "agentId": "ren", "text": "...", "messageId": "m1"}
+{"type": "agent_message", "agentId": "ren", "text": "...", "messageId": "chatall-a1-ren", "replyTo": "a1"}
 {"type": "agent_typing", "agentId": "ren"}
 {"type": "agents_status", "agents": [{"id": "ren", "state": "online"}]}
 {"type": "error", "message": "..."}
@@ -188,7 +204,7 @@ Smoke test mengirim chat ke Ren dan menunggu `agent_message` (timeout 120 dtk).
 
 ## File
 
-- `server.js` — server WebSocket + `/health`, otak agen, handoff/SOP, tulis-balik, Mode Otomatis, Obrolan Otomatis
+- `server.js` — server WebSocket + `/health`, otak agen, handoff/SOP, tulis-balik, Mode Otomatis, Obrolan Otomatis, Chat Semua Agen
 - `agents.json` — 19 agen (id, nama, role, persona — disalin dari `Agent.kt` aplikasi)
 - `sop.json` — rantai handoff antar agen + pemicunya
 - `smoke-test.js` — client uji WS (`npm test`)
