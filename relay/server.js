@@ -53,6 +53,12 @@ const AGENTS = agentsData.agents || [];
 const AGENT_BY_ID = new Map(AGENTS.map((a) => [a.id, a]));
 const sopData = loadJson('sop.json', { chains: [] });
 const SOP_CHAINS = sopData.chains || [];
+// Rules jobdesk per agen (memori persisten): relay/rules.json dimuat saat
+// start dan dimasukkan ke system prompt tiap agen SETIAP kali menjawab.
+// Kalau pemilik mengirimkan rumusan mindset spesifik per agen, perbarui
+// entri agen itu di rules.json lalu restart relay.
+const rulesData = loadJson('rules.json', { rules: {} });
+const RULES_BY_ID = rulesData.rules || {};
 
 function agentsStatus() {
   return { type: 'agents_status', agents: AGENTS.map((a) => ({ id: a.id, state: 'online' })) };
@@ -176,11 +182,19 @@ function tasksForAgent(agent, feed) {
 }
 
 // ---------------------------------------------------------------- otak agen
+// System prompt = persona + tugas terbuka + ATURAN JOBDESK (memori agen dari
+// rules.json). Rules dimuat ke prompt SETIAP kali agen menjawab — bukan
+// sekali jalan — supaya tiap agen konsisten menjawab dari sudut jobdesk-nya
+// sendiri dan tidak meniru jawaban agen lain.
 function systemPrompt(agent, feed) {
   const tasks = tasksForAgent(agent, feed);
   let prompt = `Kamu adalah ${agent.name}, ${agent.role} di Suki Office. ${agent.persona} Jawab singkat berbahasa Indonesia.`;
   if (tasks.length > 0) {
     prompt += `\n\nTugasmu yang masih terbuka menurut papan Suki Office:\n${tasks.join('\n')}`;
+  }
+  const rules = RULES_BY_ID[agent.id];
+  if (typeof rules === 'string' && rules.trim()) {
+    prompt += `\n\nATURAN JOBDESK — MEMORI ${agent.name.toUpperCase()} (disimpan sebagai memori agen; dipakai SETIAP kali kamu menjawab):\n${rules.trim()}`;
   }
   return prompt;
 }
@@ -313,6 +327,79 @@ async function maybeFollowSop(ws, fromAgent, replyText, messageId) {
   }
 }
 
+// ---------------------------------------------------------------- Gotong royong
+// Kalau satu agen menyatakan kebuntuan, relay melibatkan agen lain yang
+// relevan sesuai jobdesk, satu per satu, sampai masalah selesai — bukan
+// berhenti di satu balasan. Maks 3 bantuan per masalah (anti-loop).
+// Hanya jalan di chat & handoff pemilik, TIDAK di loop obrolan otomatis.
+const STUCK_KEYWORDS = [
+  'tidak bisa', 'tidak tahu', 'tidak mampu', 'tidak sanggup', 'tidak dapat',
+  'belum bisa', 'buntu', 'mentok', 'butuh bantuan', 'mohon bantuan',
+  'bukan bidang', 'bukan bagian saya', 'di luar kemampuan', 'di luar jobdesk',
+  'kesulitan', 'butuh keahlian',
+];
+// Peta kata kunci masalah -> agen yang paling relevan (per jobdesk).
+const HELPER_BY_KEYWORD = [
+  { re: /desain|gambar|visual|logo|warna|layout|tata letak|antarmuka/i, agentId: 'mario' },
+  { re: /3d|video|render|animasi|edit video|klip/i, agentId: 'ren' },
+  { re: /server|vps|deploy|aplikasi|kode|program|bug|error|teknis|jaringan/i, agentId: 'galih' },
+  { re: /data|angka|laporan|analisis|riset|statistik|papan/i, agentId: 'intan' },
+  { re: /keuangan|uang|anggaran|biaya|pajak|invoice|gaji/i, agentId: 'tania' },
+  { re: /pemasaran|jualan|promosi|iklan|pasar|pelanggan|penjualan/i, agentId: 'dimas' },
+  { re: /konten|sosmed|instagram|facebook|posting|reels|shorts/i, agentId: 'putri' },
+  { re: /keamanan|akses|login|akun|kata sandi|password/i, agentId: 'bagas' },
+  { re: /audit|cek|verifikasi|aturan|kebijakan|kepatuhan/i, agentId: 'fajar' },
+  { re: /strategi|rencana|target|arah|situasi/i, agentId: 'waskita' },
+  { re: /koordinasi|jadwal|tugas|tim|eksekusi/i, agentId: 'bara' },
+  { re: /humas|publik|pernyataan|media|komunikasi/i, agentId: 'gibran' },
+  { re: /keputusan|persetujuan|arah perusahaan|mandat/i, agentId: 'iqraa' },
+];
+
+function isStuck(text) {
+  const lower = String(text || '').toLowerCase();
+  return STUCK_KEYWORDS.some((k) => lower.includes(k));
+}
+
+// Pilih agen pembantu: cocokkan kata kunci masalah dulu; kalau tidak ada
+// yang cocok (atau sudah terlibat), ambil agen dari grup lain yang belum
+// terlibat — supaya sudut pandangnya beda dari agen yang mentok.
+function pickHelperAgent(problemText, involved, stuckAgent) {
+  const text = String(problemText || '');
+  for (const entry of HELPER_BY_KEYWORD) {
+    if (!entry.re.test(text)) continue;
+    const candidate = AGENT_BY_ID.get(entry.agentId);
+    if (candidate && !involved.has(candidate.id)) return candidate;
+  }
+  const rest = AGENTS.filter((a) => !involved.has(a.id));
+  if (rest.length === 0) return null;
+  const otherGroup = rest.find((a) => a.group && a.group !== stuckAgent.group);
+  return otherGroup || rest[0];
+}
+
+async function maybeCollaborate(ws, fromAgent, replyText, problemText, messageId, involved, depth) {
+  const alreadyInvolved = involved || new Set([fromAgent.id]);
+  const step = depth || 0;
+  if (step >= 3) return;
+  if (!isStuck(replyText)) return;
+  const helper = pickHelperAgent(`${problemText} ${replyText}`, alreadyInvolved, fromAgent);
+  if (!helper) return;
+  alreadyInvolved.add(helper.id);
+  console.log(`[relay] Gotong royong: ${fromAgent.id} mentok -> ${helper.id} (langkah ${step + 1}/3)`);
+  try {
+    const brief = `Gotong royong: ${fromAgent.name} mentok pada masalah ini: "${problemText}". ` +
+      `Jawaban terakhir ${fromAgent.name}: "${replyText}". ` +
+      `Bantu dari sudut jobdesk kamu (${helper.role}). Kalau bisa selesaikan, beri solusinya; ` +
+      `kalau masih butuh keahlian lain, sebutkan dengan jelas keahlian/agen apa yang dibutuhkan.`;
+    const followUp = await askBrain(helper, brief);
+    send(ws, { type: 'agent_message', agentId: helper.id, text: followUp, messageId: `${messageId}-gotong-${step + 1}` });
+    reportActivity(helper.id, `Gotong royong membantu ${fromAgent.id}: ${followUp}`).catch(() => {});
+    // Rangkaiannya berlanjut kalau helper pun mentok, sampai ada solusi.
+    await maybeCollaborate(ws, helper, followUp, problemText, messageId, alreadyInvolved, step + 1);
+  } catch (err) {
+    console.warn(`[relay] gotong royong ${fromAgent.id} -> ${helper.id} gagal: ${err.message}`);
+  }
+}
+
 // ---------------------------------------------------------------- server
 const clients = new Set();
 
@@ -342,6 +429,7 @@ async function handleChat(ws, msg) {
     send(ws, { type: 'agent_message', agentId: agent.id, text: reply, messageId });
     reportActivity(agent.id, `Menjawab chat: ${reply}`).catch(() => {});
     await maybeFollowSop(ws, agent, reply, messageId);
+    await maybeCollaborate(ws, agent, reply, text, messageId);
   } catch (err) {
     console.warn(`[relay] otak ${agent.id} gagal: ${err.message}`);
     send(ws, { type: 'error', message: `Gagal menghubungi otak ${agent.name}: ${err.message}` });
@@ -424,6 +512,7 @@ async function handleHandoff(ws, msg) {
     send(ws, { type: 'agent_message', agentId: target.id, text: reply, messageId });
     reportActivity(target.id, `Menerima handoff dari ${from ? from.id : msg.from}: ${reply}`).catch(() => {});
     await maybeFollowSop(ws, target, reply, messageId);
+    await maybeCollaborate(ws, target, reply, task, messageId);
   } catch (err) {
     console.warn(`[relay] handoff ke ${target.id} gagal: ${err.message}`);
     send(ws, { type: 'error', message: `Gagal handoff ke ${target.name}: ${err.message}` });
@@ -697,6 +786,7 @@ scheduleAutoChatRound(30000);
 server.listen(PORT, () => {
   console.log(`[relay] suki-relay v${VERSION} jalan di port ${PORT} (brain=${BRAIN_MODE}, model=${JEROUTER_MODEL}, agen=${AGENTS.length})`);
   console.log(`[relay] Obrolan otomatis TERUS-MENERUS, jeda ${AUTO_CHAT_GAP_MS} ms antar ronde (default hidup; aplikasi bisa mematikan via auto_chat).`);
+  console.log(`[relay] Rules jobdesk dimuat untuk ${Object.keys(RULES_BY_ID).length} agen (rules.json).`);
   if (BRAIN_MODE === 'local-client') {
     console.log('[relay] BRAIN_MODE=local-client — KHUSUS UJI LOKAL, bukan produksi.');
   }
