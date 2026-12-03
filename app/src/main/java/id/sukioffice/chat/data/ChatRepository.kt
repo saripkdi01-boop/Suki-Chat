@@ -17,7 +17,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-data class ChatMessage(val role: String, val text: String, val time: Long, val senderName: String = "")
+data class ChatMessage(val role: String, val text: String, val time: Long, val senderName: String = "", val audioPath: String = "")
 
 class ChatRepository(
     private val context: Context,
@@ -35,6 +35,11 @@ class ChatRepository(
     private val pendingRelay =
         java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
+    // ID pesan broadcast (obrolan otomatis / SOP / Mode Otomatis) yang sudah
+    // ditampilkan — supaya tiap pesan otomatis tampil tepat satu kali.
+    private val seenBroadcastIds =
+        java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+
     init {
         scope.launch {
             if (file.exists()) {
@@ -47,9 +52,16 @@ class ChatRepository(
             relayClient.incoming.collect { msg ->
                 when (msg.type) {
                     "agent_message" -> {
-                        if (pendingRelay.remove(msg.messageId) && msg.text.isNotBlank()) {
+                        if (msg.text.isNotBlank()) {
                             val name = AgentRegistry.agents.find { it.id == msg.agentId }?.name.orEmpty()
-                            append(ChatMessage("assistant", msg.text, System.currentTimeMillis(), name))
+                            // Balasan ke pesan pemilik (ada di pendingRelay) atau
+                            // broadcast otomatis dari relay — tampilkan sekali saja.
+                            val ownReply = pendingRelay.remove(msg.messageId)
+                            val firstBroadcast = !ownReply && seenBroadcastIds.add(msg.messageId)
+                            if (ownReply || firstBroadcast) {
+                                if (seenBroadcastIds.size > 500) seenBroadcastIds.clear()
+                                append(ChatMessage("assistant", msg.text, System.currentTimeMillis(), name))
+                            }
                         }
                     }
                     "error" -> {
@@ -128,6 +140,16 @@ class ChatRepository(
         save()
     }
 
+    /** Tambah bubble pesan suara owner (audio lokal, bisa diputar). */
+    fun addVoiceMessage(audioPath: String) {
+        append(ChatMessage("user", "Pesan suara", System.currentTimeMillis(), "", audioPath))
+    }
+
+    /** Teruskan pilihan obrolan otomatis ke relay (default hidup di relay). */
+    fun setAutoChat(enabled: Boolean) {
+        relayClient.sendAutoChat(enabled)
+    }
+
     private fun systemPrompt(agent: Agent): String {
         return "Kamu adalah ${agent.name}, ${agent.role} di Suki Office. ${agent.persona} Jawab singkat berbahasa Indonesia."
     }
@@ -148,7 +170,7 @@ class ChatRepository(
     private fun serialize(list: List<ChatMessage>): String {
         val array = JSONArray()
         list.forEach { m ->
-            array.put(JSONObject().put("role", m.role).put("text", m.text).put("time", m.time).put("sender", m.senderName))
+            array.put(JSONObject().put("role", m.role).put("text", m.text).put("time", m.time).put("sender", m.senderName).put("audio", m.audioPath))
         }
         return array.toString()
     }
@@ -161,7 +183,8 @@ class ChatRepository(
                     role = o.optString("role", "user"),
                     text = o.optString("text"),
                     time = o.optLong("time", 0L),
-                    senderName = o.optString("sender", "")
+                    senderName = o.optString("sender", ""),
+                    audioPath = o.optString("audio", "")
                 )
             }
         }.takeLast(100)
