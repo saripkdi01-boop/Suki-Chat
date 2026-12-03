@@ -23,13 +23,15 @@ import java.util.concurrent.TimeUnit
  * Pesan yang datang dari relay. `type` mengikuti protokol relay:
  * "agent_message" (balasan agen), "agent_typing", "agents_status", "error", "pong".
  * Untuk "agent_message", [agentId]/[text]/[messageId] terisi; untuk tipe lain
- * bisa kosong dan [type]-lah yang dibaca.
+ * bisa kosong dan [type]-lah yang dibaca. [replyTo] hanya terisi pada
+ * balasan mode "Semua agen": ID permintaan chat_all yang dijawab pesan ini.
  */
 data class RelayMessage(
     val agentId: String,
     val text: String,
     val messageId: String,
-    val type: String
+    val type: String,
+    val replyTo: String = ""
 )
 
 sealed interface RelayState {
@@ -95,6 +97,17 @@ class RelayClient {
         return ws.send(payload)
     }
 
+    /** Kirim chat ke SEMUA 19 agen lewat relay (mode "Semua agen"). False bila socket belum terhubung. */
+    fun sendChatAll(text: String, messageId: String): Boolean {
+        val ws = socket ?: return false
+        val payload = JSONObject()
+            .put("type", "chat_all")
+            .put("text", text)
+            .put("messageId", messageId)
+            .toString()
+        return ws.send(payload)
+    }
+
     /** Hidupkan/matikan obrolan otomatis antar agen di relay. False bila socket belum terhubung. */
     fun sendAutoChat(enabled: Boolean): Boolean {
         val ws = socket ?: return false
@@ -124,7 +137,8 @@ class RelayClient {
                         agentId = obj.optString("agentId"),
                         text = obj.optString("text"),
                         messageId = obj.optString("messageId"),
-                        type = type
+                        type = type,
+                        replyTo = obj.optString("replyTo")
                     )
                     _incoming.tryEmit(msg)
                     // "error" dari relay HANYA berarti satu pesan gagal (mis. otak
