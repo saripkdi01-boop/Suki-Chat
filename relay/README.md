@@ -29,8 +29,20 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   pernyataan agen lain — kalau tidak tahu, katakan tidak tahu; pakai
   balasan agen lain hanya jika terlihat dalam konteks, dan bila sumber
   berbeda sebutkan perbedaannya beserta sumbernya; arahkan jawaban pada
-  tujuan kantor yang tertulis, jangan mengasumsikannya. Rumusan paket ini
-  ditinjau Luna (4 perbaikan diterapkan) dan disetujui grok-4.7.
+  tujuan kantor yang tertulis, jangan mengasumsikannya. (E) ANTI-BOT +
+  ANTI-BOCOR (2026-12-03): gunakan hanya otomasi yang diizinkan platform;
+  jangan menyamarkan otomasi, meniru perilaku manusia untuk menghindari
+  deteksi, atau mengakali batas platform; patuhi batas laju, hentikan
+  tindakan bila batas/izin tidak jelas; pakai alur autentikasi dan API
+  resmi yang didokumentasikan (tanpa scraping/cookie sesi); jangan
+  tampilkan, kirim, atau simpan kredensial/token di chat, log, atau file
+  biasa — hanya lewat pengelola rahasia yang disetujui, bila tidak
+  tersedia jangan lanjutkan. Putri (Holder Sosmed) hanya boleh melakukan
+  tindakan yang diizinkan secara eksplisit dan wajib minta konfirmasi
+  sebelum memublikasikan, menghapus, atau mengirim pesan. Rumusan paket
+  ini ditinjau Luna (4 perbaikan diterapkan) dan disetujui grok-4.7;
+  klausul (E) ditinjau Luna (4 perbaikan diterapkan) dan disetujui
+  grok-4.7.
 - **Gambar agen**: balasan agen boleh memuat SATU gambar Markdown pada baris
   sendiri — `![keterangan](https://url-gambar)` (diagram, ilustrasi, hasil
   kerja visual). Relay mengekstrak URL gambar pertama dan meneruskannya
