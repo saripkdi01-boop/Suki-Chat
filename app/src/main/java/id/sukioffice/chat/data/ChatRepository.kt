@@ -1,6 +1,8 @@
 package id.sukioffice.chat.data
 
 import android.content.Context
+import id.sukioffice.chat.data.RelayClient
+import id.sukioffice.chat.data.RelayState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,13 +22,18 @@ data class ChatMessage(val role: String, val text: String, val time: Long)
 class ChatRepository(
     private val context: Context,
     private val store: AgentStore,
-    private val secure: SecureStore
+    private val secure: SecureStore,
+    private val relayClient: RelayClient
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val file = File(context.filesDir, "chat_history.json")
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
     private var saveJob: Job? = null
+
+    // ID pesan yang sedang menunggu balasan lewat relay.
+    private val pendingRelay =
+        java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     init {
         scope.launch {
@@ -35,16 +42,72 @@ class ChatRepository(
                     .onSuccess { _messages.value = it }
             }
         }
+        // Balasan agen yang datang lewat relay (asinkron) masuk ke riwayat.
+        scope.launch {
+            relayClient.incoming.collect { msg ->
+                when (msg.type) {
+                    "agent_message" -> {
+                        if (pendingRelay.remove(msg.messageId) && msg.text.isNotBlank()) {
+                            append(ChatMessage("assistant", msg.text, System.currentTimeMillis()))
+                        }
+                    }
+                    "error" -> {
+                        if (pendingRelay.remove(msg.messageId)) {
+                            append(
+                                ChatMessage(
+                                    "assistant",
+                                    "Maaf, relay gagal: ${msg.text}",
+                                    System.currentTimeMillis()
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     suspend fun send(userText: String): Result<Unit> {
+        append(ChatMessage("user", userText, System.currentTimeMillis()))
+        // Jalur 1 — relay terhubung: pesan diteruskan ke Mario lewat relay,
+        // balasan masuk lewat kolektor incoming dan ditambahkan saat tiba.
+        // (API key Jerouter dipegang relay di server, bukan aplikasi.)
+        if (relayClient.state.value is RelayState.Connected) {
+            val messageId = "m-${System.currentTimeMillis()}"
+            pendingRelay.add(messageId)
+            if (relayClient.sendChat("mario", userText, messageId)) {
+                scope.launch {
+                    delay(60_000L)
+                    if (pendingRelay.remove(messageId)) {
+                        append(
+                            ChatMessage(
+                                "assistant",
+                                "Maaf, relay tidak menjawab dalam 60 detik. " +
+                                    "Coba lagi, atau putuskan relay di Pengaturan.",
+                                System.currentTimeMillis()
+                            )
+                        )
+                    }
+                }
+                return Result.success(Unit)
+            }
+            pendingRelay.remove(messageId)
+            // sendChat gagal (socket putus di tengah jalan) — lanjut ke jalur langsung.
+        }
+        // Jalur 2 — langsung ke Jerouter (tanpa relay).
         val apiKey = secure.getApiKey()?.trim().orEmpty()
         if (apiKey.isBlank()) {
+            append(
+                ChatMessage(
+                    "assistant",
+                    "Maaf, API key belum diatur di Pengaturan",
+                    System.currentTimeMillis()
+                )
+            )
             return Result.failure(IllegalStateException("API key belum diatur di Pengaturan"))
         }
         val baseUrl = store.baseUrl.first()
         val model = store.selectedModel.first()
-        append(ChatMessage("user", userText, System.currentTimeMillis()))
         val history = _messages.value.map { it.role to it.text }
         val result = JerouterClient(baseUrl, apiKey)
             .chat(model, systemPrompt(), history, 1500)
