@@ -188,7 +188,7 @@ function tasksForAgent(agent, feed) {
 // sendiri dan tidak meniru jawaban agen lain.
 function systemPrompt(agent, feed) {
   const tasks = tasksForAgent(agent, feed);
-  let prompt = `Kamu adalah ${agent.name}, ${agent.role} di Suki Office. ${agent.persona} Jawab singkat berbahasa Indonesia.`;
+  let prompt = `Kamu adalah ${agent.name}, ${agent.role} di Suki Office. ${agent.persona} Jawab singkat berbahasa Indonesia. Kalau sebuah gambar (diagram, ilustrasi, hasil kerja visual) membantu menjelaskan, sertakan SATU gambar Markdown pada baris sendiri: ![keterangan singkat](https://url-gambar) — aplikasi menampilkannya sebagai bubble gambar yang bisa diketuk untuk dilihat besar.`;
   if (tasks.length > 0) {
     prompt += `\n\nTugasmu yang masih terbuka menurut papan Suki Office:\n${tasks.join('\n')}`;
   }
@@ -320,7 +320,7 @@ async function maybeFollowSop(ws, fromAgent, replyText, messageId) {
   console.log(`[relay] SOP: ${fromAgent.id} -> ${next.id} (pemicu cocok)`);
   try {
     const followUp = await askBrain(next, chain.task);
-    send(ws, { type: 'agent_message', agentId: next.id, text: followUp, messageId: `${messageId}-sop` });
+    send(ws, agentMessage(next.id, followUp, `${messageId}-sop`));
     reportActivity(next.id, `Tindak lanjut SOP dari ${fromAgent.id}: ${followUp}`).catch(() => {});
   } catch (err) {
     console.warn(`[relay] SOP ${fromAgent.id} -> ${next.id} gagal: ${err.message}`);
@@ -391,7 +391,7 @@ async function maybeCollaborate(ws, fromAgent, replyText, problemText, messageId
       `Bantu dari sudut jobdesk kamu (${helper.role}). Kalau bisa selesaikan, beri solusinya; ` +
       `kalau masih butuh keahlian lain, sebutkan dengan jelas keahlian/agen apa yang dibutuhkan.`;
     const followUp = await askBrain(helper, brief);
-    send(ws, { type: 'agent_message', agentId: helper.id, text: followUp, messageId: `${messageId}-gotong-${step + 1}` });
+    send(ws, agentMessage(helper.id, followUp, `${messageId}-gotong-${step + 1}`));
     reportActivity(helper.id, `Gotong royong membantu ${fromAgent.id}: ${followUp}`).catch(() => {});
     // Rangkaiannya berlanjut kalau helper pun mentok, sampai ada solusi.
     await maybeCollaborate(ws, helper, followUp, problemText, messageId, alreadyInvolved, step + 1);
@@ -411,6 +411,22 @@ function broadcast(obj) {
   for (const ws of clients) send(ws, obj);
 }
 
+// Lampiran gambar agen: balasan boleh memuat gambar Markdown ![ket](url).
+// Relay mengekstrak URL gambar pertama dan meneruskannya sebagai field
+// `imageUrl` di agent_message, supaya aplikasi merendernya sebagai bubble
+// gambar (bisa diketuk untuk lihat besar). Tanpa gambar, field tidak ada.
+const IMAGE_MD_RE = /!\[[^\]]*\]\((https?:\/\/[^\s)]+)\)/;
+function extractImageUrl(text) {
+  const m = IMAGE_MD_RE.exec(String(text || ''));
+  return m ? m[1] : null;
+}
+function agentMessage(agentId, text, messageId, extra) {
+  const msg = { type: 'agent_message', agentId, text, messageId, ...(extra || {}) };
+  const imageUrl = extractImageUrl(text);
+  if (imageUrl) msg.imageUrl = imageUrl;
+  return msg;
+}
+
 async function handleChat(ws, msg) {
   const agent = AGENT_BY_ID.get(msg.agentId);
   if (!agent) {
@@ -426,7 +442,7 @@ async function handleChat(ws, msg) {
   send(ws, { type: 'agent_typing', agentId: agent.id });
   try {
     const reply = await askBrain(agent, text);
-    send(ws, { type: 'agent_message', agentId: agent.id, text: reply, messageId });
+    send(ws, agentMessage(agent.id, reply, messageId));
     reportActivity(agent.id, `Menjawab chat: ${reply}`).catch(() => {});
     await maybeFollowSop(ws, agent, reply, messageId);
     await maybeCollaborate(ws, agent, reply, text, messageId);
@@ -471,13 +487,7 @@ async function handleChatAll(ws, msg) {
         const line = String(reply || '').replace(/\s+/g, ' ').trim().slice(0, 500);
         if (!line) { failed += 1; continue; }
         answered += 1;
-        broadcast({
-          type: 'agent_message',
-          agentId: agent.id,
-          text: line,
-          messageId: `chatall-${reqKey}-${agent.id}`,
-          replyTo: requestId,
-        });
+        broadcast(agentMessage(agent.id, line, `chatall-${reqKey}-${agent.id}`, { replyTo: requestId }));
       } catch (err) {
         failed += 1;
         console.warn(`[relay] chat_all: otak ${agent.id} gagal: ${err.message}`);
@@ -509,7 +519,7 @@ async function handleHandoff(ws, msg) {
   send(ws, { type: 'agent_typing', agentId: target.id });
   try {
     const reply = await askBrain(target, brief);
-    send(ws, { type: 'agent_message', agentId: target.id, text: reply, messageId });
+    send(ws, agentMessage(target.id, reply, messageId));
     reportActivity(target.id, `Menerima handoff dari ${from ? from.id : msg.from}: ${reply}`).catch(() => {});
     await maybeFollowSop(ws, target, reply, messageId);
     await maybeCollaborate(ws, target, reply, task, messageId);
@@ -636,7 +646,7 @@ async function autoModeSweep() {
         owner,
         `Mode Otomatis: tugas ini sudah backlog lebih dari 48 jam — "${item.title || item.body}". Buat rencana status singkat: apa hambatannya, langkah berikutnya, dan kapan selesai.`
       );
-      broadcast({ type: 'agent_message', agentId: owner.id, text: plan, messageId: `auto-${Date.now()}` });
+      broadcast(agentMessage(owner.id, plan, `auto-${Date.now()}`));
       reportActivity(owner.id, `Mode Otomatis — rencana backlog >48 jam: ${plan}`).catch(() => {});
     } catch (err) {
       console.warn(`[relay] Mode Otomatis gagal untuk ${owner.id}: ${err.message}`);
@@ -747,7 +757,7 @@ async function autoChatRound() {
         const line = String(reply || '').replace(/\s+/g, ' ').trim().slice(0, 500);
         if (!line) continue;
         said.push({ name: agent.name, text: line });
-        broadcast({ type: 'agent_message', agentId: agent.id, text: line, messageId: `auto-chat-${roundId}-${i}` });
+        broadcast(agentMessage(agent.id, line, `auto-chat-${roundId}-${i}`));
       } catch (err) {
         console.warn(`[relay] Obrolan otomatis: otak ${agent.id} gagal: ${err.message}`);
       }
