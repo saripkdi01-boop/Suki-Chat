@@ -35,6 +35,16 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   terhubung, dan menulis balik via `lapor_aktivitas` (hanya bila token ada).
   Tugas tanpa tanggal dianggap lama hanya bila judul/isinya mengandung kata
   "backlog".
+- **Obrolan otomatis**: tiap `AUTO_CHAT_INTERVAL_MS` (default 5 menit),
+  relay memulai satu ronde obrolan: topik dari feed papan terbaru (tugas /
+  pengumuman; bila feed kosong, topik default bergilir), 3 agen bicara
+  masing-masing satu baris singkat (pemilik tugas + 2 lain, atau
+  round-robin), tiap baris di-broadcast ke semua aplikasi yang terhubung
+  sebagai `agent_message` (`messageId` `auto-chat-<ronde>-<giliran>`).
+  Satu ronde dalam satu waktu; gagal panggil otak hanya dicatat di log.
+  Aplikasi bisa menghidupkan/mematikan loop dengan pesan
+  `{"type":"auto_chat","enabled":false}` (default hidup). Obrolan otomatis
+  tidak menulis ke papan, supaya papan tidak dibanjiri obrolan.
 
 ## Protokol WebSocket
 
@@ -44,6 +54,7 @@ Aplikasi → Relay:
 {"type": "hello", "role": "app"}
 {"type": "chat", "agentId": "ren", "text": "...", "messageId": "m1"}
 {"type": "handoff", "from": "ren", "to": "salsa", "task": "...", "context": "..."}
+{"type": "auto_chat", "enabled": true}
 {"type": "ping"}
 ```
 
@@ -71,6 +82,7 @@ Endpoint HTTP: `GET /health` → `{"status":"ok","relay":"suki-relay",...}`.
 | `MCP_BASE_URL` | `https://mcp-kantor-suki.vercel.app/mcp` | Papan MCP (JSON-RPC) |
 | `MCP_TOKEN` | — | Opsional; tanpa token, tulis-balik dilewati |
 | `AUTO_MODE_INTERVAL_MS` | `600000` | Jeda sapuan Mode Otomatis (ms) |
+| `AUTO_CHAT_INTERVAL_MS` | `300000` | Jeda ronde Obrolan Otomatis (ms) |
 | `BRAIN_MODE` | `direct` | `direct` (produksi) atau `local-client` (uji lokal) |
 
 `BRAIN_MODE=local-client` adalah **khusus uji lokal di VM**: pemanggilan
@@ -120,7 +132,7 @@ Smoke test mengirim chat ke Ren dan menunggu `agent_message` (timeout 120 dtk).
 
 ## File
 
-- `server.js` — server WebSocket + `/health`, otak agen, handoff/SOP, tulis-balik, Mode Otomatis
+- `server.js` — server WebSocket + `/health`, otak agen, handoff/SOP, tulis-balik, Mode Otomatis, Obrolan Otomatis
 - `agents.json` — 19 agen (id, nama, role, persona — disalin dari `Agent.kt` aplikasi)
 - `sop.json` — rantai handoff antar agen + pemicunya
 - `smoke-test.js` — client uji WS (`npm test`)
