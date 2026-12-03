@@ -19,6 +19,7 @@ class AgentStore(private val context: Context) {
         val BUBBLE_ENABLED = booleanPreferencesKey("bubble_enabled")
         val BASE_URL = stringPreferencesKey("base_url")
         val SELECTED_MODEL = stringPreferencesKey("selected_model")
+        val CACHED_MODELS = stringPreferencesKey("cached_models")
         fun agent(id: String) = booleanPreferencesKey("agent_${id}_enabled")
     }
 
@@ -28,6 +29,13 @@ class AgentStore(private val context: Context) {
     val bubbleEnabled: Flow<Boolean> = prefs.map { it[Keys.BUBBLE_ENABLED] ?: false }
     val baseUrl: Flow<String> = prefs.map { it[Keys.BASE_URL] ?: DEFAULT_BASE_URL }
     val selectedModel: Flow<String> = prefs.map { it[Keys.SELECTED_MODEL] ?: DEFAULT_MODEL }
+
+    // Daftar model terakhir yang berhasil dimuat dari GET /v1/models.
+    // Disimpan lokal supaya pemilih model tetap bisa dipakai offline;
+    // tombol "Muat daftar model" di Pengaturan memperbaruinya.
+    val cachedModels: Flow<List<String>> = prefs.map {
+        it[Keys.CACHED_MODELS]?.split("\n")?.filter { s -> s.isNotBlank() } ?: emptyList()
+    }
 
     fun isAgentEnabled(id: String): Flow<Boolean> = prefs.map { it[Keys.agent(id)] ?: true }
 
@@ -43,6 +51,9 @@ class AgentStore(private val context: Context) {
     suspend fun setBaseUrl(v: String) = context.dataStore.edit { it[Keys.BASE_URL] = v }
 
     suspend fun setSelectedModel(v: String) = context.dataStore.edit { it[Keys.SELECTED_MODEL] = v }
+
+    suspend fun setCachedModels(v: List<String>) =
+        context.dataStore.edit { it[Keys.CACHED_MODELS] = v.joinToString("\n") }
 
     suspend fun setAgentEnabled(id: String, v: Boolean) =
         context.dataStore.edit { it[Keys.agent(id)] = v }
