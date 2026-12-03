@@ -1,0 +1,503 @@
+// Suki Relay v1.0.0 — WebSocket always-on untuk 19 agen Suki Office.
+//
+// Peran relay: menjadi jalur LIVE antara aplikasi Suki Chat dan otak tiap agen
+// (model lewat Jerouter). Papan MCP Suki Office tetap catatan resmi yang
+// asinkron (tugas -> laporan); relay TIDAK menggantikannya, hanya menulis
+// balik ringkasan aktivitas ke papan lewat lapor_aktivitas.
+//
+// Konfigurasi HANYA via environment variable (lihat .env.example).
+// Secret (JEROUTER_API_KEY, MCP_TOKEN) TIDAK PERNAH ditulis ke log.
+
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { execFile } = require('child_process');
+const WebSocket = require('ws');
+
+// ---------------------------------------------------------------- konfigurasi
+const PORT = Number(process.env.PORT || 8787);
+const JEROUTER_BASE_URL = (process.env.JEROUTER_BASE_URL || 'https://je.jerouter.web.id').replace(/\/$/, '');
+const JEROUTER_API_KEY = process.env.JEROUTER_API_KEY || '';
+const JEROUTER_MODEL = process.env.JEROUTER_MODEL || 'deepseek-unrestricted';
+const MCP_BASE_URL = (process.env.MCP_BASE_URL || 'https://mcp-kantor-suki.vercel.app/mcp').replace(/\/$/, '');
+// Feed publik ada di root server MCP (.../feed), BUKAN di bawah .../mcp
+// (sesuai McpBoardClient.kt di aplikasi). MCP_FEED_URL boleh menimpa bila perlu.
+const MCP_FEED_URL = (process.env.MCP_FEED_URL || MCP_BASE_URL.replace(/\/mcp$/, '')).replace(/\/$/, '') + '/feed';
+const MCP_TOKEN = process.env.MCP_TOKEN || '';
+const AUTO_MODE_INTERVAL_MS = Number(process.env.AUTO_MODE_INTERVAL_MS || 600000);
+const BRAIN_MODE = (process.env.BRAIN_MODE || 'direct').toLowerCase();
+const JEROUTER_CLIENT_PY = '/home/hatch/workspace/custom-connectors/custom.jerouter/bin/client.py';
+
+const VERSION = '1.0.0';
+const STARTED_AT = Date.now();
+
+// ---------------------------------------------------------------- data statis
+function loadJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, file), 'utf8'));
+  } catch (err) {
+    console.warn(`[relay] gagal baca ${file}: ${err.message} — pakai data kosong`);
+    return fallback;
+  }
+}
+
+const agentsData = loadJson('agents.json', { agents: [] });
+const AGENTS = agentsData.agents || [];
+const AGENT_BY_ID = new Map(AGENTS.map((a) => [a.id, a]));
+const sopData = loadJson('sop.json', { chains: [] });
+const SOP_CHAINS = sopData.chains || [];
+
+function agentsStatus() {
+  return { type: 'agents_status', agents: AGENTS.map((a) => ({ id: a.id, state: 'online' })) };
+}
+
+// ---------------------------------------------------------------- feed papan
+// Feed publik: GET {MCP_FEED_URL}, tanpa auth. Bentuk ASLI feed (dicek live):
+// { agents: [...19 agen, currentTask...], tasks: [{id,title,agentId,status,
+//   priority,updatedAt}], announcements: [{fromAgentId,text,createdAt}],
+//   activity: [...] }.
+// Catatan: agentId di feed memakai id server (mis. "desainer" = Salsa,
+// "dirut" = Iqraa, "humas" = Gibran) — dipetakan ke id aplikasi di bawah.
+// Parser tetap menerima bentuk umum lain (array, atau objek dengan kunci
+// announcements/items/feed/data) supaya tahan perubahan.
+const FEED_AGENT_MAP = {
+  dirut: 'iqraa', komisaris: 'widia', waskita: 'waskita', direktur: 'dirga',
+  penasihat: 'laras', mario: 'mario', desainer: 'salsa', ren: 'ren',
+  manajer: 'bara', koordinator: 'rani', administrasi: 'tania', galih: 'galih',
+  security: 'bagas', auditor: 'fajar', analyst: 'intan', editor: 'yoga',
+  dimas: 'dimas', putri: 'putri', humas: 'gibran',
+};
+const mapFeedAgentId = (id) => FEED_AGENT_MAP[id] || id || '';
+
+function parseFeed(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    console.warn(`[relay] feed bukan JSON: ${err.message}`);
+    return [];
+  }
+  const pick = (obj, keys) => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  };
+  const items = [];
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    // Bentuk asli: tasks + announcements.
+    if (Array.isArray(parsed.tasks)) {
+      for (const t of parsed.tasks) {
+        if (!t || typeof t !== 'object') continue;
+        items.push({
+          title: pick(t, ['title', 'judul', 'nama']),
+          body: t.status ? `Status: ${t.status}${t.priority ? `, prioritas ${t.priority}` : ''}` : pick(t, ['body', 'isi', 'text']),
+          time: pick(t, ['updatedAt', 'created_at', 'waktu', 'time', 'tanggal']),
+          agentId: mapFeedAgentId(t.agentId),
+          status: typeof t.status === 'string' ? t.status.toLowerCase() : '',
+        });
+      }
+    }
+    if (Array.isArray(parsed.announcements)) {
+      for (const a of parsed.announcements) {
+        if (!a || typeof a !== 'object') continue;
+        const body = pick(a, ['text', 'isi', 'body']);
+        if (!body) continue;
+        items.push({
+          title: body.slice(0, 80),
+          body,
+          time: pick(a, ['createdAt', 'created_at', 'waktu', 'time']),
+          agentId: mapFeedAgentId(a.fromAgentId),
+          status: '',
+        });
+      }
+    }
+    if (items.length > 0) return items.filter((it) => it.title || it.body);
+  }
+  // Bentuk umum lain.
+  let arr = [];
+  if (Array.isArray(parsed)) arr = parsed;
+  else if (parsed && typeof parsed === 'object') {
+    for (const key of ['announcements', 'items', 'feed', 'data']) {
+      if (Array.isArray(parsed[key])) { arr = parsed[key]; break; }
+    }
+  }
+  return arr
+    .filter((it) => it && typeof it === 'object')
+    .map((it) => ({
+      title: pick(it, ['judul', 'title', 'nama']),
+      body: pick(it, ['isi', 'body', 'text', 'deskripsi']),
+      time: pick(it, ['waktu', 'created_at', 'time', 'tanggal']),
+      agentId: mapFeedAgentId(it.agentId || it.agen),
+      status: typeof it.status === 'string' ? it.status.toLowerCase() : '',
+    }))
+    .filter((it) => it.title || it.body);
+}
+
+async function fetchFeed() {
+  try {
+    const res = await fetch(MCP_FEED_URL, { signal: AbortSignal.timeout(15000) });
+    if (!res.ok) {
+      console.warn(`[relay] feed HTTP ${res.status}`);
+      return [];
+    }
+    return parseFeed(await res.text());
+  } catch (err) {
+    console.warn(`[relay] gagal ambil feed: ${err.message}`);
+    return [];
+  }
+}
+
+// Tugas agen itu yang masih backlog/proses, dari feed (maks 5 baris).
+// Cocok berdasarkan agentId feed (sudah dipetakan ke id aplikasi), atau
+// bila item menyebut nama agen.
+function tasksForAgent(agent, feed) {
+  const needle = agent.name.toLowerCase();
+  return feed
+    .filter((it) => {
+      const isOpen = it.status === 'backlog' || it.status === 'proses' ||
+        `${it.title} ${it.body}`.toLowerCase().includes('backlog');
+      if (it.agentId) return it.agentId === agent.id && (isOpen || it.status === '');
+      const hay = `${it.title} ${it.body}`.toLowerCase();
+      return hay.includes(needle) && isOpen;
+    })
+    .slice(0, 5)
+    .map((it) => `- ${it.title || it.body.slice(0, 80)}${it.status ? ` [${it.status}]` : ''}${it.time ? ` (${it.time})` : ''}`);
+}
+
+// ---------------------------------------------------------------- otak agen
+function systemPrompt(agent, feed) {
+  const tasks = tasksForAgent(agent, feed);
+  let prompt = `Kamu adalah ${agent.name}, ${agent.role} di Suki Office. ${agent.persona} Jawab singkat berbahasa Indonesia.`;
+  if (tasks.length > 0) {
+    prompt += `\n\nTugasmu yang masih terbuka menurut papan Suki Office:\n${tasks.join('\n')}`;
+  }
+  return prompt;
+}
+
+// Mode produksi: POST OpenAI-compatible ke Jerouter.
+async function askBrainDirect(system, userText) {
+  if (!JEROUTER_API_KEY) throw new Error('JEROUTER_API_KEY belum diatur');
+  const res = await fetch(`${JEROUTER_BASE_URL}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${JEROUTER_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: JEROUTER_MODEL,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: userText },
+      ],
+      max_tokens: 800,
+    }),
+    signal: AbortSignal.timeout(120000),
+  });
+  const payload = await res.text();
+  if (!res.ok) throw new Error(`Jerouter HTTP ${res.status}: ${payload.slice(0, 200)}`);
+  const data = JSON.parse(payload);
+  const text = data?.choices?.[0]?.message?.content;
+  if (typeof text !== 'string' || !text.trim()) throw new Error('Jerouter mengembalikan balasan kosong');
+  return text.trim();
+}
+
+// Mode uji lokal di VM: lewat client.py konektor Jerouter. Key tetap di dalam
+// surrogate exchange konektor dan TIDAK PERNAH muncul di kode/log relay.
+function askBrainLocalClient(model, combinedPrompt) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'python3',
+      [JEROUTER_CLIENT_PY, 'chat', model, combinedPrompt, '800'],
+      { timeout: 150000, maxBuffer: 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          // Jangan bocorkan traceback Python ke client — kirim ringkasnya saja.
+          const detail = String(stderr || err.message);
+          const httpLine = detail.match(/HTTP Error \d+: [^\n]*/);
+          return reject(new Error(`client.py gagal: ${httpLine ? httpLine[0] : err.message}`));
+        }
+        const out = String(stdout || '').trim();
+        try {
+          const parsed = JSON.parse(out);
+          const text = parsed?.response?.choices?.[0]?.message?.content;
+          if (typeof text === 'string' && text.trim()) return resolve(text.trim());
+          return resolve(out);
+        } catch {
+          return resolve(out); // stdout mentah sebagai teks balasan
+        }
+      }
+    );
+  });
+}
+
+async function askBrain(agent, userText) {
+  const feed = await fetchFeed();
+  const system = systemPrompt(agent, feed);
+  if (BRAIN_MODE === 'local-client') {
+    return askBrainLocalClient(JEROUTER_MODEL, `${system}\n\nPengguna: ${userText}`);
+  }
+  return askBrainDirect(system, userText);
+}
+
+// ---------------------------------------------------------------- tulis-balik
+let rpcId = 1;
+
+async function reportActivity(agentId, activity) {
+  const ringkas = String(activity || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (!ringkas) return;
+  if (!MCP_TOKEN) {
+    // BUKAN error: chat tetap jalan, hanya tidak tercatat di papan.
+    console.warn(`[relay] MCP_TOKEN kosong — lapor_aktivitas untuk ${agentId} dilewati: "${ringkas}"`);
+    return;
+  }
+  try {
+    const res = await fetch(MCP_BASE_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${MCP_TOKEN}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: rpcId++,
+        method: 'tools/call',
+        params: {
+          name: 'lapor_aktivitas',
+          arguments: { agen: agentId, aktivitas: ringkas },
+        },
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) console.warn(`[relay] lapor_aktivitas HTTP ${res.status} untuk ${agentId}`);
+  } catch (err) {
+    console.warn(`[relay] lapor_aktivitas gagal untuk ${agentId}: ${err.message}`);
+  }
+}
+
+// ---------------------------------------------------------------- SOP
+// Setelah balasan agen, cek pemicu SOP (case-insensitive). Kalau cocok,
+// minta agen 'to' menindaklanjuti SATU langkah saja. Balasan lanjutan
+// dikirim sebagai agent_message kedua; tidak ada rantai lanjutan lagi,
+// supaya tidak terjadi loop agen tanpa henti.
+async function maybeFollowSop(ws, fromAgent, replyText, messageId) {
+  const lower = replyText.toLowerCase();
+  const chain = SOP_CHAINS.find(
+    (c) => c.from === fromAgent.id &&
+      Array.isArray(c.trigger) &&
+      c.trigger.some((t) => lower.includes(String(t).toLowerCase()))
+  );
+  if (!chain) return;
+  const next = AGENT_BY_ID.get(chain.to);
+  if (!next) {
+    console.warn(`[relay] SOP menunjuk agen tak dikenal: ${chain.to}`);
+    return;
+  }
+  console.log(`[relay] SOP: ${fromAgent.id} -> ${next.id} (pemicu cocok)`);
+  try {
+    const followUp = await askBrain(next, chain.task);
+    send(ws, { type: 'agent_message', agentId: next.id, text: followUp, messageId: `${messageId}-sop` });
+    reportActivity(next.id, `Tindak lanjut SOP dari ${fromAgent.id}: ${followUp}`).catch(() => {});
+  } catch (err) {
+    console.warn(`[relay] SOP ${fromAgent.id} -> ${next.id} gagal: ${err.message}`);
+  }
+}
+
+// ---------------------------------------------------------------- server
+const clients = new Set();
+
+function send(ws, obj) {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function broadcast(obj) {
+  for (const ws of clients) send(ws, obj);
+}
+
+async function handleChat(ws, msg) {
+  const agent = AGENT_BY_ID.get(msg.agentId);
+  if (!agent) {
+    send(ws, { type: 'error', message: `Agen tidak dikenal: ${msg.agentId || '(kosong)'}` });
+    return;
+  }
+  const text = String(msg.text || '').trim();
+  if (!text) {
+    send(ws, { type: 'error', message: 'Pesan chat kosong.' });
+    return;
+  }
+  const messageId = String(msg.messageId || `m-${Date.now()}`);
+  send(ws, { type: 'agent_typing', agentId: agent.id });
+  try {
+    const reply = await askBrain(agent, text);
+    send(ws, { type: 'agent_message', agentId: agent.id, text: reply, messageId });
+    reportActivity(agent.id, `Menjawab chat: ${reply}`).catch(() => {});
+    await maybeFollowSop(ws, agent, reply, messageId);
+  } catch (err) {
+    console.warn(`[relay] otak ${agent.id} gagal: ${err.message}`);
+    send(ws, { type: 'error', message: `Gagal menghubungi otak ${agent.name}: ${err.message}` });
+  }
+}
+
+async function handleHandoff(ws, msg) {
+  const target = AGENT_BY_ID.get(msg.to);
+  if (!target) {
+    send(ws, { type: 'error', message: `Agen tujuan handoff tidak dikenal: ${msg.to || '(kosong)'}` });
+    return;
+  }
+  const from = AGENT_BY_ID.get(msg.from);
+  const task = String(msg.task || '').trim();
+  const context = String(msg.context || '').trim();
+  if (!task) {
+    send(ws, { type: 'error', message: 'Handoff tanpa tugas.' });
+    return;
+  }
+  const messageId = String(msg.messageId || `h-${Date.now()}`);
+  const brief = `Handoff dari ${from ? from.name : msg.from || 'agen lain'}: ${task}${context ? `\nKonteks: ${context}` : ''}`;
+  send(ws, { type: 'agent_typing', agentId: target.id });
+  try {
+    const reply = await askBrain(target, brief);
+    send(ws, { type: 'agent_message', agentId: target.id, text: reply, messageId });
+    reportActivity(target.id, `Menerima handoff dari ${from ? from.id : msg.from}: ${reply}`).catch(() => {});
+    await maybeFollowSop(ws, target, reply, messageId);
+  } catch (err) {
+    console.warn(`[relay] handoff ke ${target.id} gagal: ${err.message}`);
+    send(ws, { type: 'error', message: `Gagal handoff ke ${target.name}: ${err.message}` });
+  }
+}
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/health' || req.url === '/health/') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      status: 'ok',
+      relay: 'suki-relay',
+      version: VERSION,
+      agents: AGENTS.length,
+      clients: clients.size,
+      brainMode: BRAIN_MODE,
+      model: JEROUTER_MODEL,
+      uptimeSeconds: Math.floor((Date.now() - STARTED_AT) / 1000),
+    }));
+    return;
+  }
+  res.writeHead(404, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'not found — pakai WebSocket, atau GET /health' }));
+});
+
+const wss = new WebSocket.Server({ server });
+
+wss.on('connection', (ws) => {
+  clients.add(ws);
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  send(ws, { type: 'welcome', relay: 'suki-relay', version: VERSION });
+  send(ws, agentsStatus());
+  console.log(`[relay] client terhubung (${clients.size} aktif)`);
+
+  ws.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(String(raw));
+    } catch {
+      send(ws, { type: 'error', message: 'Pesan bukan JSON yang valid.' });
+      return;
+    }
+    switch (msg.type) {
+      case 'hello':
+        send(ws, agentsStatus());
+        break;
+      case 'chat':
+        handleChat(ws, msg).catch((e) => console.warn(`[relay] chat error: ${e.message}`));
+        break;
+      case 'handoff':
+        handleHandoff(ws, msg).catch((e) => console.warn(`[relay] handoff error: ${e.message}`));
+        break;
+      case 'ping':
+        send(ws, { type: 'pong' });
+        break;
+      default:
+        send(ws, { type: 'error', message: `Tipe pesan tidak dikenal: ${msg.type || '(kosong)'}` });
+    }
+  });
+
+  ws.on('close', () => {
+    clients.delete(ws);
+    console.log(`[relay] client putus (${clients.size} aktif)`);
+  });
+  ws.on('error', (err) => console.warn(`[relay] WS error: ${err.message}`));
+});
+
+// Heartbeat: ping tiap 30 detik, putuskan koneksi yang tidak menjawab.
+setInterval(() => {
+  for (const ws of clients) {
+    if (ws.isAlive === false) { ws.terminate(); clients.delete(ws); continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch { /* abaikan */ }
+  }
+}, 30000);
+
+// ---------------------------------------------------------------- Mode Otomatis
+// Tiap AUTO_MODE_INTERVAL_MS: sapu feed, cari tugas backlog berumur >48 jam,
+// minta rencana status ke agen pemiliknya, dorong hasilnya ke semua aplikasi
+// yang terhubung, dan tulis balik via lapor_aktivitas (hanya bila token ada).
+// Tugas tanpa tanggal: dianggap lama hanya bila judul/isi mengandung "backlog".
+function parseFeedDate(timeStr) {
+  if (!timeStr) return null;
+  const d = new Date(timeStr);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+async function autoModeSweep() {
+  const feed = await fetchFeed();
+  if (feed.length === 0) return;
+  const now = Date.now();
+  const stale = [];
+  for (const item of feed) {
+    // Hanya tugas (punya agentId + status), bukan pengumuman.
+    if (!item.agentId || item.status !== 'backlog') continue;
+    const date = parseFeedDate(item.time);
+    // Tugas tanpa tanggal dianggap lama hanya bila judul/isi mengandung "backlog".
+    const isOld = date
+      ? (now - date.getTime() > 48 * 3600 * 1000)
+      : `${item.title} ${item.body}`.toLowerCase().includes('backlog');
+    if (!isOld) continue;
+    const owner = AGENT_BY_ID.get(item.agentId);
+    if (owner) stale.push({ item, owner });
+  }
+  // Satu sapuan: maks 3 tugas, supaya tidak membanjiri chat.
+  for (const { item, owner } of stale.slice(0, 3)) {
+    console.log(`[relay] Mode Otomatis: tugas backlog >48 jam milik ${owner.id}: ${item.title || item.body.slice(0, 60)}`);
+    try {
+      const plan = await askBrain(
+        owner,
+        `Mode Otomatis: tugas ini sudah backlog lebih dari 48 jam — "${item.title || item.body}". Buat rencana status singkat: apa hambatannya, langkah berikutnya, dan kapan selesai.`
+      );
+      broadcast({ type: 'agent_message', agentId: owner.id, text: plan, messageId: `auto-${Date.now()}` });
+      reportActivity(owner.id, `Mode Otomatis — rencana backlog >48 jam: ${plan}`).catch(() => {});
+    } catch (err) {
+      console.warn(`[relay] Mode Otomatis gagal untuk ${owner.id}: ${err.message}`);
+    }
+  }
+}
+
+setInterval(() => {
+  autoModeSweep().catch((e) => console.warn(`[relay] sapuan otomatis error: ${e.message}`));
+}, AUTO_MODE_INTERVAL_MS);
+
+server.listen(PORT, () => {
+  console.log(`[relay] suki-relay v${VERSION} jalan di port ${PORT} (brain=${BRAIN_MODE}, model=${JEROUTER_MODEL}, agen=${AGENTS.length})`);
+  if (BRAIN_MODE === 'local-client') {
+    console.log('[relay] BRAIN_MODE=local-client — KHUSUS UJI LOKAL, bukan produksi.');
+  }
+  if (!MCP_TOKEN) {
+    console.warn('[relay] MCP_TOKEN kosong — lapor_aktivitas akan dilewati (chat tetap jalan).');
+  }
+  if (BRAIN_MODE === 'direct' && !JEROUTER_API_KEY) {
+    console.warn('[relay] JEROUTER_API_KEY kosong — mode direct tidak bisa menjawab sampai key diisi.');
+  }
+});
