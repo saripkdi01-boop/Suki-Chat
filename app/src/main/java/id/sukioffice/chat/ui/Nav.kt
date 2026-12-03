@@ -1,6 +1,8 @@
 package id.sukioffice.chat.ui
 
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Build
@@ -52,9 +54,13 @@ fun SukiChatNav(container: AppContainer) {
 
     Scaffold(
         bottomBar = {
+            // Bottom bar ringkas dan modern: 72dp (bukan 80dp standar) — cukup
+            // untuk ikon 20dp + label kecil tanpa terpotong inset sistem bawah.
+            // (Luna: 60dp terlalu pendek, konten bisa terdesak inset.)
             NavigationBar(
+                modifier = Modifier.height(72.dp),
                 containerColor = MaterialTheme.colorScheme.surface,
-                tonalElevation = 8.dp
+                tonalElevation = 4.dp
             ) {
                 Route.items.forEach { route ->
                     NavigationBarItem(
@@ -71,9 +77,18 @@ fun SukiChatNav(container: AppContainer) {
                             }
                         },
                         icon = {
-                            Icon(imageVector = route.icon, contentDescription = route.label)
+                            Icon(
+                                imageVector = route.icon,
+                                contentDescription = route.label,
+                                modifier = Modifier.size(20.dp)
+                            )
                         },
-                        label = { Text(route.label) },
+                        label = {
+                            Text(
+                                route.label,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
                             selectedTextColor = MaterialTheme.colorScheme.primary,
