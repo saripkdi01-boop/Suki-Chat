@@ -1,5 +1,6 @@
 package id.sukioffice.chat.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,6 +15,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,11 +47,14 @@ fun SettingsScreen(
     val bubbleEnabled by container.agentStore.bubbleEnabled.collectAsState(initial = false)
     val baseUrl by container.agentStore.baseUrl.collectAsState(initial = "")
     val selectedModel by container.agentStore.selectedModel.collectAsState(initial = "")
+    val cachedModels by container.agentStore.cachedModels.collectAsState(initial = emptyList())
 
     var urlText by remember { mutableStateOf(baseUrl) }
     var keyText by remember { mutableStateOf(container.secureStore.getApiKey() ?: "") }
     var modelText by remember { mutableStateOf(selectedModel) }
     var checkResult by remember { mutableStateOf("") }
+    var probeResult by remember { mutableStateOf("") }
+    var modelsLoading by remember { mutableStateOf(false) }
 
     // Stores emit asynchronously; fill the fields once the flows deliver a value.
     LaunchedEffect(baseUrl, selectedModel) {
@@ -92,6 +97,98 @@ fun SettingsScreen(
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = {
+                    val url = urlText.trim()
+                    val key = keyText.trim()
+                    scope.launch {
+                        modelsLoading = true
+                        probeResult = ""
+                        val result = JerouterClient(url, key).listModels()
+                        modelsLoading = false
+                        result.fold(
+                            onSuccess = { models ->
+                                container.agentStore.setCachedModels(models)
+                                checkResult = "Daftar model dimuat: ${models.size} model"
+                            },
+                            onFailure = { error ->
+                                checkResult = "Gagal memuat daftar: ${error.message ?: "tidak diketahui"}"
+                            }
+                        )
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                enabled = !modelsLoading
+            ) {
+                Text(if (modelsLoading) "Memuat…" else "Muat daftar model")
+            }
+
+            Button(
+                onClick = {
+                    val url = urlText.trim()
+                    val key = keyText.trim()
+                    val model = modelText.trim()
+                    scope.launch {
+                        probeResult = "Mengetes $model…"
+                        val t0 = System.currentTimeMillis()
+                        val result = JerouterClient(url, key).chat(
+                            model = model,
+                            system = "Kamu pemeriksa koneksi. Jawab sangat singkat.",
+                            messages = listOf("user" to "Jawab dengan satu kata: ok"),
+                            maxTokens = 5
+                        )
+                        val dt = (System.currentTimeMillis() - t0) / 1000.0
+                        probeResult = result.fold(
+                            onSuccess = { text ->
+                                "ON — $model menjawab dalam ${"%.1f".format(dt)} dtk: \"$text\""
+                            },
+                            onFailure = { error ->
+                                "OFF — $model gagal: ${error.message ?: "tidak diketahui"}"
+                            }
+                        )
+                    }
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Tes model")
+            }
+        }
+
+        if (probeResult.isNotEmpty()) {
+            Text(probeResult, style = MaterialTheme.typography.bodyMedium)
+        }
+
+        if (cachedModels.isNotEmpty()) {
+            Text(
+                "Pilih model (${cachedModels.size}) — ketuk untuk memakai",
+                style = MaterialTheme.typography.titleSmall
+            )
+            cachedModels.forEach { m ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            modelText = m
+                            scope.launch { container.agentStore.setSelectedModel(m) }
+                        },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RadioButton(
+                        selected = (modelText == m),
+                        onClick = {
+                            modelText = m
+                            scope.launch { container.agentStore.setSelectedModel(m) }
+                        }
+                    )
+                    Text(m, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
 
         Button(
             onClick = {
@@ -166,7 +263,7 @@ fun SettingsScreen(
         Text("Tentang", style = MaterialTheme.typography.titleMedium)
 
         Text(
-            text = "Suki Chat 1.0.0 — Otak chat di aplikasi ini adalah model yang kamu pilih " +
+            text = "Suki Chat 2.0.0 — Otak chat di aplikasi ini adalah model yang kamu pilih " +
                 "di Jerouter (bukan Muse Spark). Switch agen tidak menghidupkan server agen " +
                 "lain — papan Suki Office bersifat asinkron.",
             style = MaterialTheme.typography.bodyMedium
