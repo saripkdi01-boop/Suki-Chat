@@ -3,6 +3,7 @@ package id.sukioffice.chat.data
 import android.content.Context
 import android.content.Intent
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -38,6 +39,28 @@ class VoiceHelper(private val context: Context) {
     fun isSttAvailable(): Boolean =
         SpeechRecognizer.isRecognitionAvailable(context)
 
+    // Di API 31+, utamakan recognizer on-device bila modelnya tersedia;
+    // bila tidak, pakai recognizer standar (bisa memakai jaringan).
+    private fun createRecognizer(): SpeechRecognizer {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+        ) {
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+        } else {
+            SpeechRecognizer.createSpeechRecognizer(context)
+        }
+    }
+
+    private fun releaseRecognizer() {
+        listening = false
+        try {
+            recognizer?.destroy()
+        } catch (e: Exception) {
+            // Abaikan.
+        }
+        recognizer = null
+    }
+
     /** Mulai mendengarkan (STT). Callback final hanya dikirim sekali per sesi. */
     fun startListening() {
         if (listening) return
@@ -52,8 +75,9 @@ class VoiceHelper(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         }
+        var rec: SpeechRecognizer? = null
         try {
-            val rec = SpeechRecognizer.createSpeechRecognizer(context)
+            rec = createRecognizer()
             rec.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {}
                 override fun onBeginningOfSpeech() {}
@@ -64,6 +88,7 @@ class VoiceHelper(private val context: Context) {
                     listening = false
                     onSttError?.invoke("Pengenalan suara gagal (kode $error).")
                     onStopped?.invoke()
+                    releaseRecognizer()
                 }
 
                 override fun onResults(results: Bundle?) {
@@ -76,6 +101,7 @@ class VoiceHelper(private val context: Context) {
                         onFinal?.invoke(text)
                     }
                     onStopped?.invoke()
+                    releaseRecognizer()
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
@@ -92,6 +118,11 @@ class VoiceHelper(private val context: Context) {
             rec.startListening(intent)
         } catch (e: Exception) {
             listening = false
+            try {
+                rec?.destroy()
+            } catch (e2: Exception) {
+                // Abaikan.
+            }
             recognizer = null
             onSttError?.invoke("Tidak bisa memulai pengenalan suara: ${e.message}")
             onStopped?.invoke()
@@ -111,8 +142,9 @@ class VoiceHelper(private val context: Context) {
         if (recorder != null) return recordingPath
         val dir = File(context.filesDir, "voice_notes").apply { mkdirs() }
         val path = File(dir, "vn-${System.currentTimeMillis()}.m4a").absolutePath
+        var rec: MediaRecorder? = null
         return try {
-            val rec = MediaRecorder().apply {
+            rec = MediaRecorder().apply {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -124,6 +156,12 @@ class VoiceHelper(private val context: Context) {
             recordingPath = path
             path
         } catch (e: Exception) {
+            try {
+                rec?.release()
+            } catch (e2: Exception) {
+                // Abaikan.
+            }
+            File(path).delete()
             recorder = null
             recordingPath = null
             null
@@ -153,20 +191,25 @@ class VoiceHelper(private val context: Context) {
 
     /** Lepas STT + perekam. Panggil saat layar ditinggalkan. */
     fun destroy() {
-        try {
-            recorder?.release()
-        } catch (e: Exception) {
-            // Abaikan.
-        }
+        val rec = recorder
         recorder = null
+        val path = recordingPath
         recordingPath = null
-        try {
-            recognizer?.destroy()
-        } catch (e: Exception) {
-            // Abaikan.
+        if (rec != null) {
+            // Rekaman aktif yang ditinggalkan: hentikan dan hapus file parsial.
+            try {
+                rec.stop()
+            } catch (e: Exception) {
+                // Abaikan: rekaman terlalu pendek untuk di-stop.
+            }
+            try {
+                rec.release()
+            } catch (e: Exception) {
+                // Abaikan.
+            }
+            if (path != null) File(path).delete()
         }
-        recognizer = null
-        listening = false
+        releaseRecognizer()
     }
 }
 
