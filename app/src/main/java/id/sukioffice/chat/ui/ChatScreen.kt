@@ -6,6 +6,7 @@ import android.media.MediaPlayer
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -692,6 +693,9 @@ private fun AutoModeBannerBox(onDismiss: () -> Unit) {
     }
 }
 
+// combinedClickable masih @ExperimentalFoundationApi di Compose 1.7.0 —
+// tanpa opt-in ini kompilasi gagal (penyebab run CI 74-105 gagal).
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(
     message: ChatMessage,
