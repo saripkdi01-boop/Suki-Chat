@@ -1,0 +1,93 @@
+package id.sukioffice.chat.ui
+
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import id.sukioffice.chat.AppContainer
+import id.sukioffice.chat.MainActivity
+
+sealed class Route(val route: String, val label: String, val icon: ImageVector) {
+
+    object Chat : Route("chat", "Chat", Icons.Default.Email)
+    object Agents : Route("agents", "Agen", Icons.Default.Person)
+    object Groups : Route("groups", "Grup", Icons.Default.AccountCircle)
+    object Benchmark : Route("benchmark", "Ukur", Icons.Default.Build)
+    object Feed : Route("feed", "Papan", Icons.Default.List)
+    object Settings : Route("settings", "Atur", Icons.Default.Settings)
+
+    companion object {
+        val items = listOf(Chat, Agents, Groups, Benchmark, Feed, Settings)
+    }
+}
+
+@Composable
+fun SukiChatNav(container: AppContainer) {
+    val navController = rememberNavController()
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = backStackEntry?.destination?.route
+    val context = LocalContext.current
+
+    Scaffold(
+        bottomBar = {
+            NavigationBar {
+                Route.items.forEach { route ->
+                    NavigationBarItem(
+                        selected = currentRoute == route.route,
+                        onClick = {
+                            if (currentRoute != route.route) {
+                                navController.navigate(route.route) {
+                                    popUpTo(navController.graph.findStartDestination().id) {
+                                        saveState = true
+                                    }
+                                    launchSingleTop = true
+                                    restoreState = true
+                                }
+                            }
+                        },
+                        icon = {
+                            Icon(imageVector = route.icon, contentDescription = route.label)
+                        },
+                        label = { Text(route.label) }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        NavHost(
+            navController = navController,
+            startDestination = Route.Chat.route,
+            modifier = Modifier.padding(innerPadding)
+        ) {
+            composable(Route.Chat.route) { ChatScreen(container) }
+            composable(Route.Agents.route) { AgentsScreen(container) }
+            composable(Route.Groups.route) { GroupsScreen(container) }
+            composable(Route.Benchmark.route) { BenchmarkScreen(container) }
+            composable(Route.Feed.route) { FeedScreen(container) }
+            composable(Route.Settings.route) {
+                SettingsScreen(container) {
+                    (context as? MainActivity)?.openOverlaySettings()
+                }
+            }
+        }
+    }
+}
