@@ -35,16 +35,22 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   terhubung, dan menulis balik via `lapor_aktivitas` (hanya bila token ada).
   Tugas tanpa tanggal dianggap lama hanya bila judul/isinya mengandung kata
   "backlog".
-- **Obrolan otomatis**: tiap `AUTO_CHAT_INTERVAL_MS` (default 5 menit),
-  relay memulai satu ronde obrolan: topik dari feed papan terbaru (tugas /
-  pengumuman; bila feed kosong, topik default bergilir), 3 agen bicara
-  masing-masing satu baris singkat (pemilik tugas + 2 lain, atau
-  round-robin), tiap baris di-broadcast ke semua aplikasi yang terhubung
-  sebagai `agent_message` (`messageId` `auto-chat-<ronde>-<giliran>`).
-  Satu ronde dalam satu waktu; gagal panggil otak hanya dicatat di log.
-  Aplikasi bisa menghidupkan/mematikan loop dengan pesan
+- **Obrolan otomatis (terus-menerus, sejak v2.2.1)**: begitu satu ronde
+  obrolan selesai, ronde berikutnya langsung dijadwalkan setelah jeda
+  singkat `AUTO_CHAT_GAP_MS` (default 5 detik) — tanpa timer 5 menit.
+  Topik bergilir: feed papan terbaru yang belum dipakai di 4 ronde
+  terakhir; bila tidak ada item feed baru, putar 4 topik default bergilir.
+  Tiap ronde: 3 agen bicara masing-masing satu baris singkat (pemilik
+  tugas + 2 lain, atau round-robin), tiap baris di-broadcast ke semua
+  aplikasi yang terhubung sebagai `agent_message`
+  (`messageId` `auto-chat-<ronde>-<giliran>`). Satu ronde dalam satu
+  waktu; gagal panggil otak hanya dicatat di log. Aplikasi bisa
+  menghidupkan/mematikan loop dengan pesan
   `{"type":"auto_chat","enabled":false}` (default hidup). Obrolan otomatis
   tidak menulis ke papan, supaya papan tidak dibanjiri obrolan.
+  **Catatan: obrolan terus-menerus berarti panggilan model ke Jerouter
+  juga jalan terus (tiap ronde ~3 panggilan).** `AUTO_CHAT_INTERVAL_MS`
+  (timer 5 menit, v2.2) sudah tidak dipakai lagi sejak v2.2.1.
 
 ## Protokol WebSocket
 
@@ -82,8 +88,11 @@ Endpoint HTTP: `GET /health` → `{"status":"ok","relay":"suki-relay",...}`.
 | `MCP_BASE_URL` | `https://mcp-kantor-suki.vercel.app/mcp` | Papan MCP (JSON-RPC) |
 | `MCP_TOKEN` | — | Opsional; tanpa token, tulis-balik dilewati |
 | `AUTO_MODE_INTERVAL_MS` | `600000` | Jeda sapuan Mode Otomatis (ms) |
-| `AUTO_CHAT_INTERVAL_MS` | `300000` | Jeda ronde Obrolan Otomatis (ms) |
+| `AUTO_CHAT_GAP_MS` | `5000` | Jeda antar ronde Obrolan Otomatis terus-menerus (ms) |
 | `BRAIN_MODE` | `direct` | `direct` (produksi) atau `local-client` (uji lokal) |
+
+`AUTO_CHAT_INTERVAL_MS` (timer 5 menit, v2.2) sudah **tidak dipakai lagi**
+sejak v2.2.1 — loop obrolan kini terus-menerus dengan jeda `AUTO_CHAT_GAP_MS`.
 
 `BRAIN_MODE=local-client` adalah **khusus uji lokal di VM**: pemanggilan
 Jerouter diganti dengan menjalankan `client.py` konektor Jerouter; key tetap
