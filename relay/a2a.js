@@ -17,16 +17,20 @@
 //
 // Toggle: endpoint A2A hidup hanya bila server.js mengaktifkannya
 // (env A2A_ENABLED=true; default MATI — WS tetap jalur utama).
-// Auth: TIDAK ada di v1 (batas kepercayaan sama dengan WebSocket hari ini).
-// Dedupe SendMessage berdasarkan messageId BELUM diimplementasikan di v1
-// (spec: MAY) — a2a_messages memakai messageId sebagai PRIMARY KEY sehingga
-// pesan yang sama tidak tersimpan ganda di database.
-// Batasan v1 (jujur): CancelTask tidak menghentikan panggilan model yang
-// sedang berjalan; push notification tidak didukung (-32003); extended
-// agent card tidak dikonfigurasi (-32007).
-'use strict';
+//
+// Rilis 2.7.0 (relay 1.3.0) — FINAL: auth antar agen (X-A2A-Key, env
+// A2A_API_KEY; bila tidak diatur, auth mati seperti v1), dedupe SendMessage
+// by messageId, CancelTask menghentikan emisi event (panggilan model yang
+// sedang berjalan TIDAK bisa dibatalkan — batas jujur, lihat API-A2A.md),
+// SSE resume via Last-Event-ID + keep-alive, timeout SendMessage/executor,
+// push notification (env A2A_PUSH_ENABLED) dengan SSRF guard, extended
+// agent card (env A2A_EXTENDED_CARD_ENABLED), rate limit per-IP + validasi
+// Content-Type + sanitasi error internal. Semua env bisa di-override lewat
+// opts pada createHttpHandler / createSukiA2aHandler.
+// 'use strict';
 
 const crypto = require('crypto');
+const dns = require('dns').promises;
 
 // Daftar state lifecycle Task sesuai a2a.proto (SCREAMING_SNAKE_CASE)
 const TASK_STATES = Object.freeze({
@@ -145,6 +149,177 @@ const PUSH_CONFIG_METHODS = new Set([
 
 const DEFAULT_HISTORY_LIMIT = 100;
 
+// ---------------------------------------------------------------------------
+// Konfigurasi 2.7.0 (env, bisa di-override lewat opts). Default aman: auth
+// mati bila A2A_API_KEY tidak diatur; push + extended card mati; timeout dan
+// rate limit sesuai spec/kebutuhan relay kecil (1 vCPU, 2 GB RAM).
+function envInt(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+function envBool(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  return raw === 'true';
+}
+
+function resolveA2aConfig(opts) {
+  const o = isPlainObject(opts) ? opts : {};
+  return {
+    // Bila kosong, auth antar agen MATI (kompatibel v1 / WebSocket hari ini).
+    apiKey: typeof o.apiKey === 'string' ? o.apiKey : (process.env.A2A_API_KEY || ''),
+    pushEnabled: o.pushEnabled !== undefined ? Boolean(o.pushEnabled) : envBool('A2A_PUSH_ENABLED', false),
+    extendedCardEnabled: o.extendedCardEnabled !== undefined
+      ? Boolean(o.extendedCardEnabled)
+      : envBool('A2A_EXTENDED_CARD_ENABLED', false),
+    // Timeout SendMessage blocking; habis → kembalikan task apa adanya (WORKING).
+    sendTimeoutMs: o.sendTimeoutMs !== undefined ? o.sendTimeoutMs : envInt('A2A_SEND_TIMEOUT_MS', 120000),
+    // Batas executor; habis → task FAILED (panggilan model tidak bisa di-abort).
+    executorTimeoutMs: o.executorTimeoutMs !== undefined
+      ? o.executorTimeoutMs
+      : envInt('A2A_EXECUTOR_TIMEOUT_MS', 180000),
+    rateLimitPerMinute: o.rateLimitPerMinute !== undefined
+      ? o.rateLimitPerMinute
+      : envInt('A2A_RATE_LIMIT_PER_MINUTE', 60),
+    sseKeepAliveMs: o.sseKeepAliveMs !== undefined ? o.sseKeepAliveMs : envInt('A2A_SSE_KEEPALIVE_MS', 30000),
+    eventBufferSize: o.eventBufferSize !== undefined ? o.eventBufferSize : envInt('A2A_EVENT_BUFFER_SIZE', 50),
+    pushWebhookTimeoutMs: o.pushWebhookTimeoutMs !== undefined
+      ? o.pushWebhookTimeoutMs
+      : envInt('A2A_PUSH_WEBHOOK_TIMEOUT_MS', 10000),
+    // HANYA untuk pengujian lokal (webhook ke 127.0.0.1). Default MATI.
+    allowPrivateWebhooks: o.allowPrivateWebhooks !== undefined
+      ? Boolean(o.allowPrivateWebhooks)
+      : envBool('A2A_ALLOW_PRIVATE_WEBHOOKS', false),
+  };
+}
+
+const API_KEY_HEADER = 'X-A2A-Key';
+const API_KEY_SCHEME_NAME = 'X-A2A-Key';
+
+/**
+ * Bentuk securitySchemes A2A v1.0.1 (oneof apiKeySecurityScheme) untuk card.
+ * Client Kotlin membaca bentuk ini via extractApiKeyHeaderName.
+ */
+function apiKeySecuritySchemes() {
+  return {
+    [API_KEY_SCHEME_NAME]: {
+      apiKeySecurityScheme: {
+        name: API_KEY_HEADER,
+        location: 'header',
+        description: 'Kunci antar agen untuk operasi JSON-RPC A2A (header X-A2A-Key).'
+      }
+    }
+  };
+}
+
+function apiKeySecurityRequirements() {
+  return [{ [API_KEY_SCHEME_NAME]: [] }];
+}
+
+/**
+ * Perbandingan constant-time. Bila tidak ada key yang dikonfigurasi,
+ * auth dianggap MATI dan semua request lolos (kompatibel v1).
+ * Key TIDAK PERNAH ditulis ke log.
+ */
+function apiKeyMatches(config, provided) {
+  const expected = config && typeof config.apiKey === 'string' ? config.apiKey : '';
+  if (!expected) return true;
+  if (typeof provided !== 'string' || !provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+// Rate limit sederhana per-IP (jendela 60 detik, hitung di memori).
+function createRateLimiter(limitPerMinute) {
+  const buckets = new Map();
+  const windowMs = 60000;
+  return {
+    check(ip) {
+      if (!limitPerMinute || limitPerMinute <= 0) return { allowed: true };
+      const now = Date.now();
+      if (buckets.size > 5000) {
+        for (const [k, v] of buckets) {
+          if (now - v.windowStart >= windowMs) buckets.delete(k);
+        }
+      }
+      let b = buckets.get(ip);
+      if (!b || now - b.windowStart >= windowMs) {
+        b = { windowStart: now, count: 0 };
+        buckets.set(ip, b);
+      }
+      b.count += 1;
+      if (b.count > limitPerMinute) {
+        return {
+          allowed: false,
+          retryAfterSec: Math.max(1, Math.ceil((b.windowStart + windowMs - now) / 1000))
+        };
+      }
+      return { allowed: true };
+    }
+  };
+}
+
+// ---------------------------------------------------------------- SSRF guard
+// Menolak URL webhook yang menunjuk ke alamat privat/loopback/link-local.
+// Dipakai sebelum pengiriman webhook push notification. allowPrivate=true
+// HANYA untuk pengujian lokal; default MATI (produksi selalu menolak).
+function isPrivateIp(ip) {
+  if (typeof ip !== 'string') return true;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    if (a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 0) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 192 && b === 0) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    return false;
+  }
+  const low = ip.toLowerCase();
+  if (low === '::1' || low === '::') return true;
+  if (low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')) return true;
+  if (low.startsWith('fc') || low.startsWith('fd')) return true;
+  if (low.startsWith('ff')) return true;
+  return false;
+}
+
+async function assertPublicWebhookUrl(urlString, allowPrivate) {
+  let u;
+  try {
+    u = new URL(String(urlString || ''));
+  } catch (_e) {
+    throw new Error('URL webhook tidak valid');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error('URL webhook harus http/https');
+  }
+  if (allowPrivate) return u;
+  const host = u.hostname;
+  if (isPrivateIp(host)) {
+    throw new Error('URL webhook menunjuk alamat privat — ditolak (SSRF guard)');
+  }
+  let addrs;
+  try {
+    addrs = await dns.lookup(host, { all: true });
+  } catch (err) {
+    throw new Error(`URL webhook tidak bisa di-resolve: ${err.message}`);
+  }
+  for (const a of addrs) {
+    if (isPrivateIp(a.address)) {
+      throw new Error('URL webhook resolve ke alamat privat — ditolak (SSRF guard)');
+    }
+  }
+  return u;
+}
+
 /**
  * Kelas error internal agar handler bisa melempar error A2A / JSON-RPC secara terstruktur.
  */
@@ -235,9 +410,11 @@ function normalizeSkill(skill, fallbackId) {
  *
  * @param {object} agent - Definisi agen (wajib memiliki id atau slug).
  * @param {string} baseUrl - Base URL publik server (tanpa trailing slash).
+ * @param {object} [options] - { authEnabled: boolean } — bila true, card
+ *   mendeklarasikan securitySchemes X-A2A-Key (apiKeySecurityScheme).
  * @returns {object} Agent Card v1.0.1 valid.
  */
-function buildAgentCard(agent, baseUrl) {
+function buildAgentCard(agent, baseUrl, options) {
   if (!isPlainObject(agent)) {
     throw new TypeError('agent harus berupa objek');
   }
@@ -245,6 +422,7 @@ function buildAgentCard(agent, baseUrl) {
   if (!agentId) {
     throw new TypeError('agent.id wajib diisi');
   }
+  const authEnabled = isPlainObject(options) && options.authEnabled === true;
 
   const cleanBase = String(baseUrl || '').replace(/\/+$/, '');
   const iface = {
@@ -301,6 +479,13 @@ function buildAgentCard(agent, baseUrl) {
   if (isPlainObject(agent.securitySchemes)) card.securitySchemes = cloneJson(agent.securitySchemes);
   if (Array.isArray(agent.securityRequirements)) card.securityRequirements = cloneJson(agent.securityRequirements);
   if (Array.isArray(agent.signatures)) card.signatures = cloneJson(agent.signatures);
+  // Bila auth antar agen aktif dan agen tidak mendeklarasikan skemanya
+  // sendiri, card memakai skema X-A2A-Key bawaan (client membaca nama
+  // header dari sini). Bila auth mati, tidak ada securitySchemes.
+  if (authEnabled && !card.securitySchemes) {
+    card.securitySchemes = apiKeySecuritySchemes();
+    card.securityRequirements = apiKeySecurityRequirements();
+  }
 
   return card;
 }
@@ -323,12 +508,16 @@ function sliceHistory(history, historyLength) {
  *
  * @param {object} [options]
  * @param {number} [options.historyLength=100] - Batas maksimum jumlah message yang disimpan per task.
+ * @param {number} [options.eventBufferSize=50] - Jumlah event SSE terakhir per task yang disimpan untuk replay Last-Event-ID.
  */
 function createTaskStore(options) {
   const opts = isPlainObject(options) ? options : {};
   const maxStoredHistory = Number.isInteger(opts.historyLength) && opts.historyLength >= 0
     ? opts.historyLength
     : DEFAULT_HISTORY_LIMIT;
+  const maxBufferedEvents = Number.isInteger(opts.eventBufferSize) && opts.eventBufferSize >= 0
+    ? opts.eventBufferSize
+    : 50;
 
   // Hook opsional: dipanggil dengan task terformat SETIAP kali task dibuat
   // atau diubah (dipakai relay untuk persistensi ke db.js). Kegagalan hook
@@ -348,6 +537,15 @@ function createTaskStore(options) {
   const subscribers = new Map();
   // Urutan pembuatan untuk tie-breaker pengurutan terbaru dulu
   let sequenceCounter = 0;
+  // Dedupe SendMessage: messageId → taskId (spec MAY; berlaku seumur proses).
+  const dedupeByMessageId = new Map();
+  // Buffer event SSE per taskId: [{seq, payload}] — untuk replay Last-Event-ID.
+  const eventLog = new Map();
+  const eventSeq = new Map();
+  // Executor yang sedang berjalan per taskId: { cancelled: boolean }.
+  // CancelTask menandai cancelled=true; onEvent membuang chunk yang telat.
+  // (Panggilan model yang sedang berjalan TIDAK bisa di-abort — batas jujur.)
+  const inFlight = new Map();
 
   function formatTask(entry, formatOpts) {
     const f = isPlainObject(formatOpts) ? formatOpts : {};
@@ -382,12 +580,22 @@ function createTaskStore(options) {
   }
 
   function emitEvent(taskId, streamResponse) {
+    // Beri nomor urut per task dan simpan ke buffer replay (meski tidak ada
+    // subscriber saat ini — untuk reconnect Last-Event-ID).
+    const seq = (eventSeq.get(taskId) || 0) + 1;
+    eventSeq.set(taskId, seq);
+    if (maxBufferedEvents > 0) {
+      if (!eventLog.has(taskId)) eventLog.set(taskId, []);
+      const log = eventLog.get(taskId);
+      log.push({ seq, payload: cloneJson(streamResponse) });
+      if (log.length > maxBufferedEvents) log.splice(0, log.length - maxBufferedEvents);
+    }
     const set = subscribers.get(taskId);
     if (!set || set.size === 0) return;
     const payload = cloneJson(streamResponse);
     for (const listener of Array.from(set)) {
       try {
-        listener(payload);
+        listener(payload, seq);
       } catch (_err) {
         // Kegagalan satu listener tidak boleh memutus stream lain
       }
@@ -443,14 +651,19 @@ function createTaskStore(options) {
       msg.contextId = contextId;
       msg.taskId = id;
       pushToHistory(task, msg);
+      if (typeof msg.messageId === 'string' && msg.messageId) {
+        dedupeByMessageId.set(msg.messageId, id);
+      }
     } else if (params.inputText !== undefined && params.inputText !== null) {
+      const generatedId = crypto.randomUUID();
       pushToHistory(task, {
-        messageId: crypto.randomUUID(),
+        messageId: generatedId,
         role: 'ROLE_USER',
         parts: [{ text: String(params.inputText) }],
         contextId,
         taskId: id
       });
+      dedupeByMessageId.set(generatedId, id);
     }
 
     const entry = { task, seq: ++sequenceCounter };
@@ -495,6 +708,9 @@ function createTaskStore(options) {
       msg.contextId = task.contextId;
       msg.taskId = task.id;
       pushToHistory(task, msg);
+      if (typeof msg.messageId === 'string' && msg.messageId) {
+        dedupeByMessageId.set(msg.messageId, task.id);
+      }
     }
 
     if (patch.appendArtifact !== undefined) {
@@ -622,13 +838,77 @@ function createTaskStore(options) {
     };
   }
 
+  /**
+   * Dedupe SendMessage: kembalikan taskId yang pernah dibuat dari messageId
+   * yang sama, atau null bila belum pernah ada.
+   */
+  function getTaskIdByMessageId(messageId) {
+    if (typeof messageId !== 'string' || !messageId) return null;
+    return dedupeByMessageId.get(messageId) || null;
+  }
+
+  function registerMessageId(messageId, taskId) {
+    if (typeof messageId === 'string' && messageId && typeof taskId === 'string' && taskId) {
+      dedupeByMessageId.set(messageId, taskId);
+    }
+  }
+
+  /**
+   * Event SSE yang tersimpan untuk task, dengan nomor urut > lastSeq
+   * (untuk replay Last-Event-ID). lastSeq null/undefined → semua event.
+   */
+  function getEventsAfter(taskId, lastSeq) {
+    const log = eventLog.get(taskId) || [];
+    const floor = Number.isInteger(lastSeq) ? lastSeq : 0;
+    return log
+      .filter((e) => e.seq > floor)
+      .map((e) => ({ seq: e.seq, payload: cloneJson(e.payload) }));
+  }
+
+  function getLastEventSeq(taskId) {
+    return eventSeq.get(taskId) || 0;
+  }
+
+  /**
+   * Pelacakan executor in-flight: CancelTask menandai cancelled=true;
+   * onEvent membuang chunk yang datang setelah pembatalan.
+   */
+  function registerExecution(taskId) {
+    const token = { cancelled: false };
+    inFlight.set(taskId, token);
+    return token;
+  }
+
+  function cancelExecution(taskId) {
+    const token = inFlight.get(taskId);
+    if (token) token.cancelled = true;
+    return Boolean(token);
+  }
+
+  function isExecutionCancelled(taskId) {
+    const token = inFlight.get(taskId);
+    return Boolean(token && token.cancelled);
+  }
+
+  function unregisterExecution(taskId) {
+    inFlight.delete(taskId);
+  }
+
   return {
     createTask,
     getTask,
     updateTask,
     listTasks,
     subscribe,
-    emitEvent
+    emitEvent,
+    getTaskIdByMessageId,
+    registerMessageId,
+    getEventsAfter,
+    getLastEventSeq,
+    registerExecution,
+    cancelExecution,
+    isExecutionCancelled,
+    unregisterExecution
   };
 }
 
@@ -868,11 +1148,20 @@ function prepareTaskForMessage(taskStore, message, agent) {
 
 /**
  * Menjalankan executor untuk sebuah task dan mempublikasikan event ke taskStore.
+ *
+ * @param {number} [timeoutMs] - Batas executor; habis → task FAILED
+ *   (panggilan model yang sedang berjalan TIDAK bisa di-abort — event yang
+ *   datang telat dibuang, dan batas ini didokumentasikan di API-A2A.md).
  */
-function executeTaskAsync({ taskStore, executor, agent, message, task }) {
+function executeTaskAsync({ taskStore, executor, agent, message, task, timeoutMs }) {
   const fn = typeof executor === 'function' ? executor : mockExecutor;
+  if (typeof taskStore.registerExecution === 'function') {
+    taskStore.registerExecution(task.id);
+  }
 
   const onEvent = async (rawEvent) => {
+    // Dibatalkan (CancelTask) atau sudah terminal → buang event yang telat.
+    if (typeof taskStore.isExecutionCancelled === 'function' && taskStore.isExecutionCancelled(task.id)) return;
     const latest = taskStore.getTask(task.id);
     if (!latest || isTerminalState(latest.status.state)) return;
 
@@ -891,7 +1180,7 @@ function executeTaskAsync({ taskStore, executor, agent, message, task }) {
     }
   };
 
-  return (async () => {
+  const run = (async () => {
     try {
       await fn({
         agent: agent || {},
@@ -937,20 +1226,70 @@ function executeTaskAsync({ taskStore, executor, agent, message, task }) {
       }
     }
   })();
+
+  const timed = (typeof timeoutMs === 'number' && timeoutMs > 0)
+    ? Promise.race([
+      run,
+      new Promise((_, reject) => {
+        const err = new Error('A2A executor timeout');
+        err.code = 'A2A_EXECUTOR_TIMEOUT';
+        setTimeout(() => reject(err), timeoutMs);
+      })
+    ])
+    : run;
+
+  return timed.catch((err) => {
+    // Hanya timeout yang sampai ke sini (error executor sudah ditangani
+    // di dalam run dan task sudah FAILED). Jangan lempar ke pemanggil.
+    if (err && err.code === 'A2A_EXECUTOR_TIMEOUT') {
+      if (typeof taskStore.cancelExecution === 'function') taskStore.cancelExecution(task.id);
+      const current = taskStore.getTask(task.id);
+      if (current && !isTerminalState(current.status.state)) {
+        const failed = taskStore.updateTask(task.id, {
+          status: {
+            state: TASK_STATES.FAILED,
+            message: {
+              messageId: crypto.randomUUID(),
+              role: 'ROLE_AGENT',
+              parts: [{ text: `Executor timeout (${timeoutMs} ms)` }],
+              contextId: current.contextId,
+              taskId: current.id
+            }
+          }
+        });
+        taskStore.emitEvent(task.id, {
+          statusUpdate: {
+            taskId: failed.id,
+            contextId: failed.contextId,
+            status: failed.status
+          }
+        });
+      }
+    }
+  }).finally(() => {
+    if (typeof taskStore.unregisterExecution === 'function') taskStore.unregisterExecution(task.id);
+  });
 }
 
 /**
  * Menulis satu frame SSE berisi envelope JSON-RPC 2.0 lengkap.
+ * Bila eventId diisi, frame diawali baris `id: <seq>` (untuk resume
+ * Last-Event-ID di sisi klien).
  */
-function writeSseFrame(res, reqId, streamResponse) {
+function writeSseFrame(res, reqId, streamResponse, eventId) {
   const envelope = buildJsonRpcResult(reqId, streamResponse);
-  res.write(`data: ${JSON.stringify(envelope)}\n\n`);
+  let frame = '';
+  if (eventId !== undefined && eventId !== null) frame += `id: ${eventId}\n`;
+  frame += `data: ${JSON.stringify(envelope)}\n\n`;
+  res.write(frame);
 }
 
 /**
- * Membuka stream SSE untuk task, mengirim snapshot awal, dan menutup stream saat task terminal.
+ * Membuka stream SSE untuk task, mengirim snapshot awal, me-replay event
+ * yang terlewat (bila lastEventId diisi), lalu menutup stream saat task
+ * terminal. Keep-alive `: ping` berkala menjaga koneksi tetap hidup.
  */
-function openTaskSseStream({ res, reqId, taskStore, initialTask, onReady }) {
+function openTaskSseStream({ res, reqId, taskStore, initialTask, onReady, lastEventId, keepAliveMs }) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
@@ -959,25 +1298,46 @@ function openTaskSseStream({ res, reqId, taskStore, initialTask, onReady }) {
 
   let closed = false;
   let unsubscribe = () => {};
+  let keepAliveTimer = null;
+  let maxWrittenSeq = 0;
 
   const closeStream = () => {
     if (closed) return;
     closed = true;
+    if (keepAliveTimer) clearInterval(keepAliveTimer);
     unsubscribe();
     if (!res.writableEnded) {
       res.end();
     }
   };
 
-  res.on('close', closeStream);
-
-  // Daftarkan subscriber sebelum mengirim snapshot agar tidak ada event terlewat
-  unsubscribe = taskStore.subscribe(initialTask.id, (event) => {
+  const writeEvent = (event, seq) => {
     if (closed) return;
-    writeSseFrame(res, reqId, event);
+    // Dedupe: jangan tulis event yang nomor urutnya sudah terkirim
+    // (bisa terjadi antara snapshot dan replay).
+    if (seq !== undefined && seq !== null) {
+      if (seq <= maxWrittenSeq) return;
+      maxWrittenSeq = seq;
+    }
+    writeSseFrame(res, reqId, event, seq);
     if (event.statusUpdate && event.statusUpdate.status && isTerminalState(event.statusUpdate.status.state)) {
       closeStream();
     }
+  };
+
+  res.on('close', closeStream);
+
+  // Daftarkan subscriber SEBELUM snapshot agar tidak ada event terlewat;
+  // event yang datang selama setup ditampung dulu di antrean.
+  const queued = [];
+  let live = false;
+  unsubscribe = taskStore.subscribe(initialTask.id, (event, seq) => {
+    if (closed) return;
+    if (!live) {
+      queued.push({ event, seq });
+      return;
+    }
+    writeEvent(event, seq);
   });
 
   // Event pertama WAJIB snapshot Task saat ini
@@ -988,6 +1348,24 @@ function openTaskSseStream({ res, reqId, taskStore, initialTask, onReady }) {
     return;
   }
 
+  // Replay event yang terlewat (seq > lastEventId), lalu flush antrean live
+  if (typeof taskStore.getEventsAfter === 'function') {
+    const missed = taskStore.getEventsAfter(initialTask.id, lastEventId);
+    for (const item of missed) writeEvent(item.payload, item.seq);
+  }
+  for (const item of queued) writeEvent(item.event, item.seq);
+  queued.length = 0;
+  live = true;
+
+  // Keep-alive berkala (komentar SSE, tidak dihitung sebagai event data).
+  const pingMs = typeof keepAliveMs === 'number' && keepAliveMs > 0 ? keepAliveMs : 0;
+  if (pingMs > 0) {
+    keepAliveTimer = setInterval(() => {
+      if (!closed) res.write(': ping\n\n');
+    }, pingMs);
+    if (typeof keepAliveTimer.unref === 'function') keepAliveTimer.unref();
+  }
+
   if (typeof onReady === 'function') {
     onReady();
   }
@@ -995,8 +1373,11 @@ function openTaskSseStream({ res, reqId, taskStore, initialTask, onReady }) {
 
 /**
  * Menunggu task hingga mencapai state terminal atau interrupted (untuk blocking SendMessage).
+ *
+ * @param {number} [timeoutMs] - Bila diisi, habis → resolve dengan task apa
+ *   adanya (biasanya WORKING) agar client bisa polling/subscribe.
  */
-function waitForTaskSettle(taskStore, taskId, execPromise) {
+function waitForTaskSettle(taskStore, taskId, execPromise, timeoutMs) {
   const current = taskStore.getTask(taskId);
   if (current && (isTerminalState(current.status.state) || isInterruptedState(current.status.state))) {
     return Promise.resolve(current);
@@ -1005,10 +1386,12 @@ function waitForTaskSettle(taskStore, taskId, execPromise) {
   return new Promise((resolve) => {
     let settled = false;
     let unsubscribe = () => {};
+    let timer = null;
 
     const finish = () => {
       if (settled) return;
       settled = true;
+      if (timer) clearTimeout(timer);
       unsubscribe();
       resolve(taskStore.getTask(taskId));
     };
@@ -1021,6 +1404,10 @@ function waitForTaskSettle(taskStore, taskId, execPromise) {
         }
       }
     });
+
+    if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+      timer = setTimeout(finish, timeoutMs);
+    }
 
     if (execPromise && typeof execPromise.then === 'function') {
       execPromise.then(() => {
@@ -1039,6 +1426,222 @@ function validateHistoryLengthParam(val) {
     throw new A2AError(ERROR_CODES.INVALID_PARAMS, 'historyLength harus integer >= 0');
   }
   return val;
+}
+
+// ---------------------------------------------------------------------------
+// Push notification config (A2A v1.0.1, rilis 2.7.0).
+//
+// Penyimpanan: database (db.js, tabel a2a_push_configs) bila tersedia,
+// bila tidak memakai Map in-memory. Satu task boleh punya beberapa config
+// (masing-masing punya id sendiri).
+function createPushStore(db) {
+  const mem = new Map(); // taskId -> [{ id, url, authentication }]
+  const useDb = Boolean(
+    db
+    && typeof db.savePushConfig === 'function'
+    && typeof db.getPushConfigs === 'function'
+    && typeof db.deletePushConfig === 'function'
+  );
+
+  function normalizeConfig(raw) {
+    if (!isPlainObject(raw)) return null;
+    const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+    if (!url) return null;
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(url);
+    } catch (_e) {
+      return null;
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') return null;
+    const out = {
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : crypto.randomUUID(),
+      url,
+    };
+    if (raw.authentication !== undefined) out.authentication = cloneJson(raw.authentication);
+    return out;
+  }
+
+  return {
+    save(taskId, rawConfig) {
+      const cfg = normalizeConfig(rawConfig);
+      if (!cfg) {
+        throw new A2AError(ERROR_CODES.INVALID_PARAMS, 'push config wajib berisi url http/https yang valid');
+      }
+      if (useDb) {
+        db.savePushConfig({ id: cfg.id, taskId, url: cfg.url, authentication: cfg.authentication });
+      }
+      if (!mem.has(taskId)) mem.set(taskId, []);
+      const list = mem.get(taskId);
+      const idx = list.findIndex((c) => c.id === cfg.id);
+      if (idx >= 0) list[idx] = cfg;
+      else list.push(cfg);
+      return cloneJson(cfg);
+    },
+    list(taskId) {
+      if (useDb) {
+        try {
+          const rows = db.getPushConfigs(taskId) || [];
+          if (Array.isArray(rows) && rows.length > 0) {
+            return rows.map((r) => {
+              const cfg = { id: r.id, url: r.url };
+              if (r.authentication !== undefined) cfg.authentication = cloneJson(r.authentication);
+              return cfg;
+            });
+          }
+        } catch (_e) { /* jatuh ke memori */ }
+      }
+      return cloneJson(mem.get(taskId) || []);
+    },
+    remove(taskId, configId) {
+      let removed = false;
+      if (useDb) {
+        try {
+          removed = db.deletePushConfig(taskId, configId) === true;
+        } catch (_e) { /* abaikan */ }
+      }
+      const list = mem.get(taskId);
+      if (Array.isArray(list)) {
+        const idx = list.findIndex((c) => c.id === configId);
+        if (idx >= 0) {
+          list.splice(idx, 1);
+          removed = true;
+        }
+        if (list.length === 0) mem.delete(taskId);
+      }
+      return removed;
+    },
+  };
+}
+
+/**
+ * Membangun header auth webhook dari config.authentication.
+ * Bentuk yang didukung:
+ * - { schemes: [{ scheme: 'bearer'|'basic'|'api-key', credentials: '...' }] }
+ * - { header: 'X-...', value: '...' } (bentuk ringkas non-spec).
+ */
+function buildPushAuthHeaders(authentication) {
+  const headers = {};
+  if (!isPlainObject(authentication)) return headers;
+  if (Array.isArray(authentication.schemes) && authentication.schemes.length > 0) {
+    const s = authentication.schemes[0];
+    if (isPlainObject(s) && typeof s.credentials === 'string' && s.credentials) {
+      const scheme = String(s.scheme || '').toLowerCase();
+      if (scheme === 'bearer') headers.Authorization = `Bearer ${s.credentials}`;
+      else if (scheme === 'basic') headers.Authorization = `Basic ${s.credentials}`;
+      else if (scheme === 'api-key' || scheme === 'apikey') headers['X-API-Key'] = s.credentials;
+    }
+    return headers;
+  }
+  if (typeof authentication.header === 'string' && authentication.header.trim()
+    && typeof authentication.value === 'string' && authentication.value) {
+    headers[authentication.header.trim()] = authentication.value;
+  }
+  return headers;
+}
+
+/**
+ * Dispatcher push notification: dipanggil pada setiap perubahan task
+ * (via onTaskChange). Mengirim webhook HANYA saat task mencapai state
+ * terminal atau interrupted, sekali per (taskId, state) — at-least-once
+ * dengan satu retry backoff eksponensial. Kegagalan pengiriman TIDAK
+ * pernah merusak task live; key/secret TIDAK PERNAH di-log.
+ */
+function createPushDispatcher({ pushStore, config }) {
+  const notified = new Map(); // taskId -> Set(state)
+  const inFlightDeliveries = new Set();
+
+  async function deliver(task, cfg) {
+    const key = `${task.id}::${cfg.id}`;
+    if (inFlightDeliveries.has(key)) return;
+    inFlightDeliveries.add(key);
+    try {
+      const url = await assertPublicWebhookUrl(cfg.url, Boolean(config.allowPrivateWebhooks));
+      const headers = Object.assign(
+        {
+          'Content-Type': 'application/json; charset=utf-8',
+          'A2A-Notification': 'task-status-update',
+        },
+        buildPushAuthHeaders(cfg.authentication)
+      );
+      const body = JSON.stringify(task);
+      const attempts = [0, 2000]; // kirim, lalu satu retry setelah 2 detik
+      for (let i = 0; i < attempts.length; i += 1) {
+        if (i > 0) await new Promise((r) => setTimeout(r, attempts[i]));
+        try {
+          const res = await fetch(url.toString(), {
+            method: 'POST',
+            headers,
+            body,
+            signal: AbortSignal.timeout(config.pushWebhookTimeoutMs || 10000),
+          });
+          if (res.ok) return;
+          console.warn(`[a2a-push] webhook ${cfg.url} menjawab HTTP ${res.status} untuk task ${task.id}`);
+        } catch (err) {
+          console.warn(`[a2a-push] webhook ${cfg.url} gagal untuk task ${task.id}: ${err.message}`);
+        }
+      }
+    } catch (err) {
+      // SSRF guard / URL tidak valid — tolak diam-diam tapi tercatat.
+      console.warn(`[a2a-push] webhook ditolak untuk task ${task.id}: ${err.message}`);
+    } finally {
+      inFlightDeliveries.delete(key);
+    }
+  }
+
+  function onTaskChange(task) {
+    if (!config.pushEnabled || !pushStore) return;
+    const state = task && task.status && task.status.state;
+    if (!state || (!isTerminalState(state) && !isInterruptedState(state))) return;
+    let seen = notified.get(task.id);
+    if (!seen) {
+      seen = new Set();
+      notified.set(task.id, seen);
+    }
+    if (seen.has(state)) return;
+    seen.add(state);
+    let configs = [];
+    try {
+      configs = pushStore.list(task.id) || [];
+    } catch (_e) {
+      return;
+    }
+    for (const cfg of configs) {
+      deliver(cloneJson(task), cfg).catch(() => { /* sudah dicatat di deliver */ });
+    }
+  }
+
+  return { onTaskChange };
+}
+
+/**
+ * Extended Agent Card: card dasar + skill tambahan (rate limit, push)
+ * + capabilities.extendedAgentCard=true. Hanya bila env
+ * A2A_EXTENDED_CARD_ENABLED=true; bila tidak, server menjawab -32007.
+ */
+function buildExtendedAgentCard(agentCard, config) {
+  const card = cloneJson(agentCard);
+  card.capabilities = Object.assign({}, card.capabilities, { extendedAgentCard: true });
+  const extraSkills = [
+    {
+      id: 'rate-limits',
+      name: 'Rate Limits',
+      description: `Batas ${config.rateLimitPerMinute || 60} request POST A2A per menit per IP; `
+        + `timeout SendMessage ${config.sendTimeoutMs || 120000} ms; `
+        + `timeout executor ${config.executorTimeoutMs || 180000} ms.`,
+      tags: ['a2a', 'rate-limit', 'timeout'],
+    },
+  ];
+  if (config.pushEnabled) {
+    extraSkills.push({
+      id: 'push-notifications',
+      name: 'Push Notifications',
+      description: 'Webhook push notification aktif: config per task, at-least-once dengan satu retry.',
+      tags: ['a2a', 'push', 'webhook'],
+    });
+  }
+  card.skills = (Array.isArray(card.skills) ? card.skills : []).concat(extraSkills);
+  return card;
 }
 
 /**
@@ -1085,20 +1688,74 @@ async function handleJsonRpc(reqBody, ctx) {
   const agent = context.agent || { id: 'default', name: 'Default Agent' };
   const agentCard = context.agentCard || null;
   const executor = context.executor || mockExecutor;
+  // Konfigurasi server 2.7.0 (auth, push, timeout, rate limit). Nama
+  // a2aConfig dipakai agar tidak bentrok dengan `config` SendMessage di bawah.
+  const a2aConfig = resolveA2aConfig(context.config);
+  const pushStore = context.pushStore || null;
 
   try {
     if (PUSH_CONFIG_METHODS.has(method)) {
-      throw new A2AError(
-        ERROR_CODES.PUSH_NOTIFICATION_NOT_SUPPORTED,
-        `Operasi ${method} tidak didukung karena pushNotifications bernilai false`
-      );
+      if (!a2aConfig.pushEnabled || !pushStore) {
+        throw new A2AError(
+          ERROR_CODES.PUSH_NOTIFICATION_NOT_SUPPORTED,
+          `Operasi ${method} tidak didukung karena pushNotifications bernilai false`
+        );
+      }
+      if (!isPlainObject(params) || typeof params.taskId !== 'string' || !params.taskId.trim()) {
+        throw new A2AError(ERROR_CODES.INVALID_PARAMS, 'params.taskId wajib diisi');
+      }
+      const pushTask = taskStore.getTask(params.taskId.trim());
+      if (!pushTask) {
+        throw new A2AError(ERROR_CODES.TASK_NOT_FOUND, `Task tidak ditemukan: ${params.taskId}`);
+      }
+      if (method === 'CreateTaskPushNotificationConfig') {
+        if (!isPlainObject(params.config)) {
+          throw new A2AError(ERROR_CODES.INVALID_PARAMS, 'params.config wajib berupa objek { url, authentication? }');
+        }
+        const saved = pushStore.save(pushTask.id, params.config);
+        return buildJsonRpcResult(reqId, saved);
+      }
+      if (method === 'GetTaskPushNotificationConfig') {
+        const configs = pushStore.list(pushTask.id);
+        let found = null;
+        if (typeof params.id === 'string' && params.id.trim()) {
+          found = configs.find((c) => c.id === params.id.trim()) || null;
+        } else {
+          found = configs.length > 0 ? configs[0] : null;
+        }
+        if (!found) {
+          throw new A2AError(ERROR_CODES.TASK_NOT_FOUND, `Push config tidak ditemukan untuk task ${pushTask.id}`);
+        }
+        return buildJsonRpcResult(reqId, found);
+      }
+      if (method === 'ListTaskPushNotificationConfigs') {
+        return buildJsonRpcResult(reqId, { configs: pushStore.list(pushTask.id) });
+      }
+      // DeleteTaskPushNotificationConfig
+      if (typeof params.id !== 'string' || !params.id.trim()) {
+        throw new A2AError(ERROR_CODES.INVALID_PARAMS, 'params.id wajib diisi');
+      }
+      const removed = pushStore.remove(pushTask.id, params.id.trim());
+      if (!removed) {
+        throw new A2AError(ERROR_CODES.TASK_NOT_FOUND, `Push config tidak ditemukan: ${params.id}`);
+      }
+      return buildJsonRpcResult(reqId, { deleted: true, id: params.id.trim() });
     }
 
     if (method === 'GetExtendedAgentCard') {
-      throw new A2AError(
-        ERROR_CODES.EXTENDED_AGENT_CARD_NOT_CONFIGURED,
-        'Extended Agent Card tidak dikonfigurasi pada agen ini'
-      );
+      if (!a2aConfig.extendedCardEnabled) {
+        throw new A2AError(
+          ERROR_CODES.EXTENDED_AGENT_CARD_NOT_CONFIGURED,
+          'Extended Agent Card tidak dikonfigurasi pada agen ini'
+        );
+      }
+      if (!agentCard) {
+        throw new A2AError(
+          ERROR_CODES.EXTENDED_AGENT_CARD_NOT_CONFIGURED,
+          'Extended Agent Card tidak tersedia untuk agen ini'
+        );
+      }
+      return buildJsonRpcResult(reqId, buildExtendedAgentCard(agentCard, a2aConfig));
     }
 
     if (method === 'SendMessage' || method === 'SendStreamingMessage') {
@@ -1111,6 +1768,39 @@ async function handleJsonRpc(reqBody, ctx) {
 
       validateIncomingMessage(params.message);
       const config = validateConfiguration(params.configuration, agentCard);
+
+      // Dedupe: kirim ulang messageId yang sama → kembalikan task yang sama
+      // (spec MAY). Berlaku seumur proses; lintas restart memakai ringkasan
+      // database bila tersedia (findTaskSummaryByMessageId).
+      const dupTaskId = typeof taskStore.getTaskIdByMessageId === 'function'
+        ? taskStore.getTaskIdByMessageId(params.message.messageId)
+        : null;
+      if (dupTaskId) {
+        const dupTask = taskStore.getTask(dupTaskId);
+        if (dupTask) {
+          if (method === 'SendStreamingMessage' && context.res) {
+            openTaskSseStream({
+              res: context.res,
+              reqId,
+              taskStore,
+              initialTask: dupTask,
+              lastEventId: context.lastEventId,
+              keepAliveMs: a2aConfig.sseKeepAliveMs,
+            });
+            return null;
+          }
+          return buildJsonRpcResult(reqId, { task: dupTask });
+        }
+        if (typeof context.findTaskSummaryByMessageId === 'function') {
+          const summary = context.findTaskSummaryByMessageId(params.message.messageId);
+          if (summary) {
+            return buildJsonRpcResult(reqId, { task: summary });
+          }
+        }
+        // taskId tercatat tapi task + ringkasan tidak ditemukan — lanjut
+        // sebagai pesan baru.
+      }
+
       const task = prepareTaskForMessage(taskStore, params.message, agent);
 
       if (method === 'SendStreamingMessage') {
@@ -1120,8 +1810,13 @@ async function handleJsonRpc(reqBody, ctx) {
             reqId,
             taskStore,
             initialTask: task,
+            lastEventId: context.lastEventId,
+            keepAliveMs: a2aConfig.sseKeepAliveMs,
             onReady: () => {
-              executeTaskAsync({ taskStore, executor, agent, message: params.message, task });
+              executeTaskAsync({
+                taskStore, executor, agent, message: params.message, task,
+                timeoutMs: a2aConfig.executorTimeoutMs,
+              });
             }
           });
           return null;
@@ -1130,19 +1825,25 @@ async function handleJsonRpc(reqBody, ctx) {
         // Mode tanpa HTTP res (mis. pemanggilan langsung): kumpulkan event SSE
         const events = [{ task }];
         const unsub = taskStore.subscribe(task.id, (ev) => events.push(ev));
-        await executeTaskAsync({ taskStore, executor, agent, message: params.message, task });
+        await executeTaskAsync({
+          taskStore, executor, agent, message: params.message, task,
+          timeoutMs: a2aConfig.executorTimeoutMs,
+        });
         unsub();
         return events.map((ev) => buildJsonRpcResult(reqId, ev));
       }
 
-      const execPromise = executeTaskAsync({ taskStore, executor, agent, message: params.message, task });
+      const execPromise = executeTaskAsync({
+        taskStore, executor, agent, message: params.message, task,
+        timeoutMs: a2aConfig.executorTimeoutMs,
+      });
 
       if (config.returnImmediately === true) {
         const immediateTask = taskStore.getTask(task.id, { historyLength: config.historyLength });
         return buildJsonRpcResult(reqId, { task: immediateTask });
       }
 
-      await waitForTaskSettle(taskStore, task.id, execPromise);
+      await waitForTaskSettle(taskStore, task.id, execPromise, a2aConfig.sendTimeoutMs);
       const finalTask = taskStore.getTask(task.id, { historyLength: config.historyLength });
       return buildJsonRpcResult(reqId, { task: finalTask });
     }
@@ -1215,6 +1916,13 @@ async function handleJsonRpc(reqBody, ctx) {
         );
       }
 
+      // Tandai executor in-flight sebagai dibatalkan: chunk yang datang
+      // telat dibuang oleh onEvent. Panggilan model yang sedang berjalan
+      // TIDAK bisa di-abort (batas jujur — lihat API-A2A.md).
+      if (typeof taskStore.cancelExecution === 'function') {
+        taskStore.cancelExecution(task.id);
+      }
+
       const canceled = taskStore.updateTask(task.id, {
         status: { state: TASK_STATES.CANCELED }
       });
@@ -1251,7 +1959,9 @@ async function handleJsonRpc(reqBody, ctx) {
           res: context.res,
           reqId,
           taskStore,
-          initialTask: task
+          initialTask: task,
+          lastEventId: context.lastEventId,
+          keepAliveMs: a2aConfig.sseKeepAliveMs,
         });
         return null;
       }
@@ -1263,7 +1973,10 @@ async function handleJsonRpc(reqBody, ctx) {
     if (err instanceof A2AError) {
       return buildJsonRpcError(reqId, err.code, err.message, err.extraData);
     }
-    return buildJsonRpcError(reqId, ERROR_CODES.INTERNAL_ERROR, err && err.message ? err.message : 'Internal error');
+    // Error internal: catat lengkap di sisi server, kirim pesan generik
+    // ke client (jangan bocorkan path/stack).
+    console.error('[a2a] internal error:', err && err.stack ? err.stack : err);
+    return buildJsonRpcError(reqId, ERROR_CODES.INTERNAL_ERROR, 'Internal error');
   }
 }
 
@@ -1378,8 +2091,13 @@ function readRequestBody(req, maxBytes) {
  */
 function createHttpHandler(options) {
   const opts = isPlainObject(options) ? options : {};
+  const config = resolveA2aConfig(
+    Object.assign({}, opts, isPlainObject(opts.config) ? opts.config : {})
+  );
+  const rateLimiter = createRateLimiter(config.rateLimitPerMinute);
+  const pushStore = opts.pushStore || null;
   const agentsMap = normalizeAgentsMap(opts.agents);
-  const store = opts.taskStore || createTaskStore();
+  const store = opts.taskStore || createTaskStore({ eventBufferSize: config.eventBufferSize });
   const executor = typeof opts.executor === 'function' ? opts.executor : mockExecutor;
 
   function resolveBaseUrl(req) {
@@ -1399,7 +2117,7 @@ function createHttpHandler(options) {
       : 'belum ada agen terdaftar';
     const agentIds = list.map((a) => a.id);
     const hubVersion = typeof opts.hubVersion === 'string' && opts.hubVersion ? opts.hubVersion : '1.0.0';
-    return {
+    const hubCard = {
       name: 'Suki Relay',
       description: `Hub A2A Suki Relay untuk routing, handoff, dan discovery (${list.length} agen: ${roster}).`,
       supportedInterfaces: [
@@ -1410,7 +2128,11 @@ function createHttpHandler(options) {
         },
       ],
       version: hubVersion,
-      capabilities: { streaming: true, pushNotifications: false, extendedAgentCard: false },
+      capabilities: {
+        streaming: true,
+        pushNotifications: config.pushEnabled,
+        extendedAgentCard: config.extendedCardEnabled,
+      },
       defaultInputModes: ['text/plain'],
       defaultOutputModes: ['text/plain'],
       skills: [
@@ -1434,6 +2156,11 @@ function createHttpHandler(options) {
         },
       ],
     };
+    if (config.apiKey) {
+      hubCard.securitySchemes = apiKeySecuritySchemes();
+      hubCard.securityRequirements = apiKeySecurityRequirements();
+    }
+    return hubCard;
   }
 
   return async function a2aHttpHandler(req, res) {
@@ -1478,7 +2205,7 @@ function createHttpHandler(options) {
         if (!agent) {
           return sendJson(res, 404, { error: 'Agent tidak ditemukan', slug });
         }
-        return sendCardJson(req, res, buildAgentCard(agent, baseUrl));
+        return sendCardJson(req, res, buildAgentCard(agent, baseUrl, { authEnabled: Boolean(config.apiKey) }));
       }
 
       const rpcMatch = pathname.match(/^\/a2a\/([^/]+)$/);
@@ -1491,6 +2218,36 @@ function createHttpHandler(options) {
             ERROR_CODES.METHOD_NOT_FOUND,
             `Agen tidak dikenal: ${slug}`
           ));
+        }
+
+        // Rate limit per-IP (429 + Retry-After) — melindungi auth + executor.
+        const clientIp = (req.socket && req.socket.remoteAddress) || 'unknown';
+        const limit = rateLimiter.check(clientIp);
+        if (!limit.allowed) {
+          res.writeHead(429, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Retry-After': String(limit.retryAfterSec),
+          });
+          res.end(JSON.stringify({ error: 'Too Many Requests: batas request POST A2A per menit per IP' }));
+          return true;
+        }
+
+        // Content-Type wajib application/json bila ada (-32005).
+        const contentType = req.headers['content-type'] || '';
+        if (contentType && !contentType.includes('application/json')) {
+          return sendJson(res, 415, buildJsonRpcError(
+            null,
+            ERROR_CODES.CONTENT_TYPE_NOT_SUPPORTED,
+            'Content-Type harus application/json'
+          ));
+        }
+
+        // Auth antar agen (bila A2A_API_KEY diatur): header X-A2A-Key wajib
+        // cocok (constant-time). Key TIDAK PERNAH di-log.
+        if (!apiKeyMatches(config, req.headers[API_KEY_HEADER.toLowerCase()])) {
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Unauthorized: header X-A2A-Key tidak valid' }));
+          return true;
         }
 
         let rawBody;
@@ -1508,8 +2265,10 @@ function createHttpHandler(options) {
         }
         const rawVersionHeader = req.headers['a2a-version'];
         const a2aVersion = Array.isArray(rawVersionHeader) ? rawVersionHeader[0] : rawVersionHeader;
-        const agentCard = buildAgentCard(agent, baseUrl);
+        const agentCard = buildAgentCard(agent, baseUrl, { authEnabled: Boolean(config.apiKey) });
 
+        const lastEventIdRaw = req.headers['last-event-id'];
+        const lastEventId = Array.isArray(lastEventIdRaw) ? lastEventIdRaw[0] : lastEventIdRaw;
         const rpcResponse = await handleJsonRpc(rawBody, {
           a2aVersion,
           agent,
@@ -1517,7 +2276,13 @@ function createHttpHandler(options) {
           taskStore: store,
           executor,
           res,
-          req
+          req,
+          config,
+          pushStore,
+          lastEventId: lastEventId !== undefined ? Number(lastEventId) : undefined,
+          findTaskSummaryByMessageId: typeof opts.findTaskSummaryByMessageId === 'function'
+            ? opts.findTaskSummaryByMessageId
+            : null,
         });
 
         // Jika response sudah dikirim lewat SSE stream, tidak perlu kirim JSON lagi
@@ -1529,11 +2294,12 @@ function createHttpHandler(options) {
 
       return sendJson(res, 404, { error: 'Endpoint tidak ditemukan' });
     } catch (err) {
+      console.error('[a2a] http handler error:', err && err.stack ? err.stack : err);
       if (!res.headersSent) {
         sendJson(res, 500, buildJsonRpcError(
           null,
           ERROR_CODES.INTERNAL_ERROR,
-          err && err.message ? err.message : 'Internal server error'
+          'Internal server error'
         ));
       } else if (!res.writableEnded) {
         res.end();
@@ -1580,7 +2346,9 @@ function jobdeskSentence(rulesText) {
 
 // Membangun Agent Card A2A v1.0.1 untuk satu agen Suki (desain §4):
 // skills chat + handoff + skill grup; description = role — persona.
-function buildSukiAgentCard(agent, rulesText, baseUrl, version) {
+// options: { authEnabled, pushEnabled, extendedCardEnabled } (dari config 2.7.0).
+function buildSukiAgentCard(agent, rulesText, baseUrl, version, options) {
+  const opts = isPlainObject(options) ? options : {};
   const group = String(agent.group || '').trim();
   const gs = GROUP_SKILLS[group] || { id: 'tugas', name: 'Tugas', tags: ['tugas'] };
   const groupTag = group ? group.toLowerCase() : 'umum';
@@ -1611,10 +2379,16 @@ function buildSukiAgentCard(agent, rulesText, baseUrl, version) {
       id: agent.id,
       name: agent.name,
       description,
-      version: version || '1.2.0',
+      version: version || '1.3.0',
+      capabilities: {
+        streaming: true,
+        pushNotifications: opts.pushEnabled === true,
+        extendedAgentCard: opts.extendedCardEnabled === true,
+      },
       skills,
     },
-    baseUrl
+    baseUrl,
+    { authEnabled: opts.authEnabled === true }
   );
 }
 
@@ -1676,13 +2450,16 @@ function validateAgentCard(card) {
 }
 
 // Factory handler A2A untuk server.js. deps: { agents, rulesById, version,
-// askBrain, isStuck, storeChat, reportActivity, db }.
+// askBrain, isStuck, storeChat, reportActivity, db, config }.
 // Mengembalikan async (req, res) => true (selalu menangani request A2A).
 function createSukiA2aHandler(deps) {
   const d = isPlainObject(deps) ? deps : {};
+  const config = resolveA2aConfig(
+    Object.assign({}, d, isPlainObject(d.config) ? d.config : {})
+  );
   const agents = Array.isArray(d.agents) ? d.agents : [];
   const rulesById = isPlainObject(d.rulesById) ? d.rulesById : {};
-  const version = typeof d.version === 'string' && d.version ? d.version : '1.2.0';
+  const version = typeof d.version === 'string' && d.version ? d.version : '1.3.0';
   const askBrain = typeof d.askBrain === 'function' ? d.askBrain : null;
   const isStuck = typeof d.isStuck === 'function' ? d.isStuck : () => false;
   const storeChat = typeof d.storeChat === 'function' ? d.storeChat : () => {};
@@ -1690,10 +2467,20 @@ function createSukiA2aHandler(deps) {
   const db = d.db || null;
 
   // Perkaya agen untuk buildAgentCard generik: description + version +
-  // skills (baseUrl diisi per request dari header Host oleh handler).
+  // skills + capabilities (baseUrl diisi per request dari header Host oleh handler).
   const enrichedAgents = agents.map((agent) => {
-    const card = buildSukiAgentCard(agent, rulesById[agent.id], '', version);
-    return { ...agent, description: card.description, version, skills: card.skills };
+    const card = buildSukiAgentCard(agent, rulesById[agent.id], '', version, {
+      authEnabled: Boolean(config.apiKey),
+      pushEnabled: config.pushEnabled,
+      extendedCardEnabled: config.extendedCardEnabled,
+    });
+    return {
+      ...agent,
+      description: card.description,
+      version,
+      skills: card.skills,
+      capabilities: card.capabilities,
+    };
   });
 
   // Persistensi task ke db.js (throttle: persist bila state berubah, atau
@@ -1741,7 +2528,52 @@ function createSukiA2aHandler(deps) {
     }
   }
 
-  const taskStore = createTaskStore({ onTaskChange: persistTask });
+  // Push notification: dispatcher jalan berdampingan dengan persistensi
+  // (keduanya dipanggil dari onTaskChange; kegagalan salah satunya tidak
+  // merusak task live).
+  const pushStore = createPushStore(db);
+  const pushDispatcher = createPushDispatcher({ pushStore, config });
+  const taskStore = createTaskStore({
+    eventBufferSize: config.eventBufferSize,
+    onTaskChange: (task) => {
+      persistTask(task);
+      pushDispatcher.onTaskChange(task);
+    },
+  });
+
+  // Dedupe lintas restart: cari ringkasan task dari messageId di database
+  // (a2a_messages.message_id → a2a_tasks). Bila task sudah tidak ada di
+  // memori, kembalikan ringkasan tersimpan dengan taskId yang sama.
+  function findTaskSummaryByMessageId(messageId) {
+    if (!db || typeof db.getA2aTaskIdByMessageId !== 'function'
+      || typeof db.getA2aTaskSummary !== 'function') return null;
+    try {
+      const taskId = db.getA2aTaskIdByMessageId(messageId);
+      if (!taskId) return null;
+      const row = db.getA2aTaskSummary(taskId);
+      if (!row) return null;
+      const summary = {
+        id: row.id,
+        contextId: row.contextId || '',
+        status: {
+          state: row.state || TASK_STATES.UNSPECIFIED,
+          timestamp: new Date(row.updatedAt || Date.now()).toISOString(),
+        },
+        history: [],
+        artifacts: [],
+      };
+      if (row.resultText) {
+        summary.artifacts.push({
+          artifactId: `a2a-summary-${row.id}`,
+          name: 'Hasil tersimpan',
+          parts: [{ text: row.resultText }],
+        });
+      }
+      return summary;
+    } catch (_e) {
+      return null;
+    }
+  }
 
   // Executor Suki: jalankan askBrain agen tujuan (streaming Dahono),
   // kirim tiap potongan sebagai artifactUpdate, simpan ke riwayat relay,
@@ -1837,6 +2669,9 @@ function createSukiA2aHandler(deps) {
     taskStore,
     executor: sukiExecutor,
     hubVersion: version,
+    config,
+    pushStore,
+    findTaskSummaryByMessageId,
   });
 
   return async function sukiA2aHttpHandler(req, res) {
@@ -1857,13 +2692,21 @@ module.exports = {
   INTERRUPTED_STATES,
   ERROR_CODES,
   A2AError,
+  API_KEY_HEADER,
   isTerminalState,
   isInterruptedState,
   buildAgentCard,
   buildSukiAgentCard,
+  buildExtendedAgentCard,
   validateAgentCard,
   cardEtag,
   createTaskStore,
+  createPushStore,
+  createPushDispatcher,
+  resolveA2aConfig,
+  apiKeyMatches,
+  apiKeySecuritySchemes,
+  assertPublicWebhookUrl,
   handleJsonRpc,
   createHttpHandler,
   createSukiA2aHandler,

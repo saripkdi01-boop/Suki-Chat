@@ -110,6 +110,20 @@ app/src/main/java/id/sukioffice/chat/
 
 ## Versi
 
+- v2.7.0 (2026-12-12) — Rilis final A2A (relay v1.3.0): auth antar agen
+  (header `X-A2A-Key` dari env `A2A_API_KEY`, constant-time, key tidak
+  pernah di-log; card mendeklarasikan `securitySchemes`); dedupe
+  `SendMessage` by `messageId` (in-memory + db); `CancelTask` membatalkan
+  emisi event (panggilan model yang sedang berjalan tidak bisa di-abort —
+  lihat Batasan di `docs-a2a/API-A2A.md`); SSE resume/reconnect dengan
+  nomor urut event + `Last-Event-ID` (buffer 50 event); timeout kirim
+  120 detik & executor 180 detik; push notification (CRUD + webhook,
+  SSRF guard, at-least-once + 1 retry) di belakang `A2A_PUSH_ENABLED`;
+  extended agent card di belakang `A2A_EXTENDED_CARD_ENABLED`; rate limit
+  60/menit per IP (429 + `Retry-After`); validasi Content-Type; audit log
+  tanpa key. Klien `A2aClient.kt`: reconnect SSE backoff + Last-Event-ID,
+  retry-on-401 sekali setelah fetch ulang card, hormati `retry:`.
+  Tes: smoke 21/21 + E2E final `test-a2a-final.js` 38/38.
 - v2.6.0 (2026-12-12) — A2A (Agent2Agent v1.0.1) sebagai jalur HTTP
   JSON-RPC + SSE tambahan di samping WebSocket (relay v1.2.0, port 8787
   yang sama; toggle `A2A_ENABLED` default MATI; klien Kotlin

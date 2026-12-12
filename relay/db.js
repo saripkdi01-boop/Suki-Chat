@@ -15,6 +15,7 @@
 // - tasks: cermin feed papan MCP — dipakai kalau feed gagal diambil.
 // - a2a_tasks: task A2A (Agent2Agent v1.0.1) — status + hasil ringkas.
 // - a2a_messages: pesan di dalam task A2A (dedupe lewat message_id).
+// - a2a_push_configs: config webhook push notification per task A2A (2.7.0).
 'use strict';
 
 const fs = require('fs');
@@ -81,6 +82,11 @@ async function init(seedRules) {
       context_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
       agent_id TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',
       time INTEGER NOT NULL
+    )`);
+    db.run(`CREATE TABLE IF NOT EXISTS a2a_push_configs (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '',
+      url TEXT NOT NULL DEFAULT '', authentication TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
     )`);
     // Seed rules dari file rules.json bila tabel masih kosong.
     const count = db.exec('SELECT COUNT(*) AS n FROM agent_rules')[0].values[0][0];
@@ -300,6 +306,78 @@ function saveA2aMessage({ id, taskId, contextId, role, agentId, text, time }) {
   }
 }
 
+// --- Push notification config A2A (2.7.0) ---------------------------------
+function savePushConfig({ id, taskId, url, authentication }) {
+  if (!db) return;
+  try {
+    const now = Date.now();
+    db.run(
+      `INSERT INTO a2a_push_configs (id, task_id, url, authentication, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET task_id = excluded.task_id,
+         url = excluded.url, authentication = excluded.authentication,
+         updated_at = excluded.updated_at`,
+      [
+        String(id || ''),
+        String(taskId || ''),
+        String(url || ''),
+        JSON.stringify(authentication === undefined ? null : authentication),
+        now,
+        now,
+      ]
+    );
+    persist();
+  } catch (err) {
+    console.warn(`[relay-db] savePushConfig gagal: ${err.message}`);
+  }
+}
+
+function getPushConfigs(taskId) {
+  if (!db) return [];
+  const res = db.exec('SELECT id, task_id, url, authentication FROM a2a_push_configs WHERE task_id = ? ORDER BY created_at ASC', [String(taskId || '')]);
+  if (!res.length) return [];
+  return res[0].values.map((row) => {
+    let authentication;
+    try {
+      authentication = JSON.parse(row[3] || 'null');
+    } catch (_e) {
+      authentication = undefined;
+    }
+    const cfg = { id: row[0], taskId: row[1], url: row[2] };
+    if (authentication !== null && authentication !== undefined) cfg.authentication = authentication;
+    return cfg;
+  });
+}
+
+function deletePushConfig(taskId, configId) {
+  if (!db) return false;
+  try {
+    db.run('DELETE FROM a2a_push_configs WHERE task_id = ? AND id = ?', [String(taskId || ''), String(configId || '')]);
+    const changed = typeof db.getRowsModified === 'function' ? db.getRowsModified() : 0;
+    persist();
+    return changed > 0;
+  } catch (err) {
+    console.warn(`[relay-db] deletePushConfig gagal: ${err.message}`);
+    return false;
+  }
+}
+
+// --- Dedupe lintas restart (2.7.0) -----------------------------------------
+function getA2aTaskIdByMessageId(messageId) {
+  if (!db) return null;
+  const res = db.exec('SELECT task_id FROM a2a_messages WHERE id = ? LIMIT 1', [String(messageId || '')]);
+  if (!res.length || !res[0].values.length) return null;
+  return res[0].values[0][0] || null;
+}
+
+function getA2aTaskSummary(taskId) {
+  if (!db) return null;
+  const res = db.exec('SELECT id, context_id, state, result_text, updated_at FROM a2a_tasks WHERE id = ? LIMIT 1', [String(taskId || '')]);
+  if (!res.length || !res[0].values.length) return null;
+  const row = res[0].values[0];
+  return { id: row[0], contextId: row[1], state: row[2], resultText: row[3], updatedAt: row[4] };
+}
+
 module.exports = {
   init,
   isEnabled,
@@ -313,4 +391,9 @@ module.exports = {
   getTasks,
   saveA2aTask,
   saveA2aMessage,
+  savePushConfig,
+  getPushConfigs,
+  deletePushConfig,
+  getA2aTaskIdByMessageId,
+  getA2aTaskSummary,
 };

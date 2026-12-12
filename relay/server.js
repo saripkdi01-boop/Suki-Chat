@@ -43,10 +43,12 @@ const BRAIN_MODE = (process.env.BRAIN_MODE || 'direct').toLowerCase();
 const JEROUTER_CLIENT_PY = '/home/hatch/workspace/custom-connectors/custom.jerouter/bin/client.py';
 // A2A (Agent2Agent v1.0.1): lapisan HTTP JSON-RPC + SSE TAMBAHAN di samping
 // WebSocket, di port yang sama. Default MATI (WS tetap jalur utama);
-// hidupkan dengan A2A_ENABLED=true. Tanpa auth di v1.
+// hidupkan dengan A2A_ENABLED=true. Auth antar agen aktif bila env
+// A2A_API_KEY diatur (header X-A2A-Key); push bila A2A_PUSH_ENABLED=true.
+// Rilis 2.7.0: final — lihat docs-a2a/API-A2A.md.
 const A2A_ENABLED = process.env.A2A_ENABLED === 'true';
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const STARTED_AT = Date.now();
 
 // ---------------------------------------------------------------- data statis
