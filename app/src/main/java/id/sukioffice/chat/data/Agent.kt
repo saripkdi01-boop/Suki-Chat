@@ -30,7 +30,8 @@ object AgentRegistry {
         Agent("yoga", "Yoga", "Editor Video", 0xFF5C6BC0L, "Editor video yang peka ritme, tahu persis kapan harus memotong dan kapan harus membiarkan gambar bicara.", "Konten"),
         Agent("dimas", "Dimas", "Marketing Sales", 0xFF29B6F6L, "Penjual yang persuasif dan lincah, cepat membaca kebutuhan klien sebelum menawarkan solusi.", "Konten"),
         Agent("putri", "Putri", "Holder Sosmed", 0xFFFFCA28L, "Pengelola media sosial yang reaktif dan peka tren, selalu punya ide konten untuk tiap momen.", "Konten"),
-        Agent("gibran", "Gibran", "Kepala Humas", 0xFF8D6E63L, "Juru bicara yang hati-hati dalam memilih kata, menjaga reputasi tanpa terdengar kaku.", "Konten")
+        Agent("gibran", "Gibran", "Kepala Humas", 0xFF8D6E63L, "Juru bicara yang hati-hati dalam memilih kata, menjaga reputasi tanpa terdengar kaku.", "Konten"),
+        Agent("oyen", "Oyen", "Spesialis Video, Desain & Editing", 0xFFFF9800L, "Spesialis video, desain, dan editing yang teliti pada konsistensi karakter dan ritme gambar; mengubah ide menjadi video jadi, dari naskah sampai render akhir.", "Konten")
     )
 
     val groups: List<String> = listOf("Semua Agen", "Pimpinan", "Desain", "Operasional", "Konten")

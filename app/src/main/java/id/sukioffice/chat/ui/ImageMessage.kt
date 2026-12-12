@@ -41,7 +41,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Gambar dari URL di dalam bubble chat (tanpa dependensi baru — OkHttp
- * sudah dipakai aplikasi untuk Jerouter + relay). Di-cache di memori
+ * sudah dipakai aplikasi untuk Dahono + relay). Di-cache di memori
  * (maks 10 gambar, sisi maks 1600px) supaya scroll tidak mengunduh ulang
  * dan memori tetap aman (grok-4.7: 20 bitmap 2048px bisa ~300MB).
  */

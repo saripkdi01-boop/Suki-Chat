@@ -1,6 +1,6 @@
 # Suki Relay
 
-Service WebSocket always-on yang membuat 19 agen Suki Office benar-benar
+Service WebSocket always-on yang membuat 20 agen Suki Office benar-benar
 hidup di aplikasi Suki Chat. Relay adalah **jalur live**-nya; papan MCP Suki
 Office tetap catatan resmi yang asinkron (tugas → laporan) dan relay hanya
 menulis balik ringkasan aktivitas ke papan lewat `lapor_aktivitas`.
@@ -12,7 +12,7 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
 ## Cara kerja
 
 - Aplikasi terhubung ke relay lewat WebSocket (`ws://<host>:8787`).
-- Setiap pesan chat diteruskan ke **otak agen**: model lewat Jerouter
+- Setiap pesan chat diteruskan ke **otak agen**: model lewat Dahono
   (OpenAI-compatible `POST /v1/chat/completions`), dengan system prompt =
   persona agen dari `agents.json` + konteks tugas terbuka agen itu dari
   feed publik papan (`GET https://mcp-kantor-suki.vercel.app/feed`, tanpa auth —
@@ -63,7 +63,7 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   sebagai field `imageUrl` di `agent_message`; aplikasi merendernya sebagai
   bubble gambar yang bisa diketuk untuk dilihat besar. Teks balasan tetap
   dikirim utuh; tanpa gambar, field `imageUrl` tidak ada.
-- **Streaming**: balasan chat & handoff di-stream dari Jerouter (SSE) —
+- **Streaming**: balasan chat & handoff di-stream dari Dahono (SSE) —
   aplikasi menerima `agent_message_chunk` selagi model mengetik dan
   menampilkan draf jawabannya langsung, tanpa menunggu balasan penuh.
   Kalau streaming tidak didukung, relay jatuh kembali ke panggilan biasa.
@@ -114,7 +114,7 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   warning di log** — chat tetap jalan.
 - **Heartbeat**: ping WebSocket tiap 30 detik; `agents_status` dikirim saat
   client terhubung.
-- **Mode Otomatis**: tiap `AUTO_MODE_INTERVAL_MS` (default 10 menit), relay
+- **Mode Otomatis**: tiap `AUTO_MODE_INTERVAL_MS` (default 30 menit), relay
   menyapu feed, mencari tugas backlog berumur **>48 jam**, meminta rencana
   status ke agen pemiliknya, mendorong hasilnya ke semua aplikasi yang
   terhubung, dan menulis balik via `lapor_aktivitas` (hanya bila token ada).
@@ -122,7 +122,7 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   "backlog".
 - **Obrolan otomatis (terus-menerus, sejak v2.2.1)**: begitu satu ronde
   obrolan selesai, ronde berikutnya langsung dijadwalkan setelah jeda
-  singkat `AUTO_CHAT_GAP_MS` (default 5 detik) — tanpa timer 5 menit.
+  singkat `AUTO_CHAT_GAP_MS` (default 90 menit — regime hemat) — tanpa timer 5 menit.
   Topik bergilir: feed papan terbaru yang belum dipakai di 4 ronde
   terakhir; bila tidak ada item feed baru, putar 4 topik default bergilir.
   Tiap ronde: 5 agen bicara masing-masing satu baris singkat (pemilik
@@ -133,7 +133,7 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   menghidupkan/mematikan loop dengan pesan
   `{"type":"auto_chat","enabled":false}` (default hidup). Obrolan otomatis
   tidak menulis ke papan, supaya papan tidak dibanjiri obrolan.
-  **Catatan: obrolan terus-menerus berarti panggilan model ke Jerouter
+  **Catatan: obrolan terus-menerus berarti panggilan model ke Dahono
   juga jalan terus (tiap ronde ~5 panggilan).** `AUTO_CHAT_INTERVAL_MS`
   (timer 5 menit, v2.2) sudah tidak dipakai lagi sejak v2.2.1.
 - **Mode chat aplikasi (sejak v2.3)**: layar Chat punya pemilih mode
@@ -142,7 +142,7 @@ di VPS kecil 1 GB RAM — tidak butuh render, tidak butuh GPU.
   "Ronde otomatis" (feed obrolan otomatis seperti di atas; pesan owner
   tetap dijawab agen yang dipilih), dan "Semua agen" (pesan owner dikirim
   sebagai `{"type":"chat_all","text":"...","messageId":"a-..."}` — relay
-  meminta balasan singkat (maks 500 karakter) dari SEMUA 19 agen dan
+  meminta balasan singkat (maks 500 karakter) dari SEMUA 20 agen dan
   me-broadcast tiap balasan SEGERA setelah kembali sebagai
   `agent_message` dengan `messageId` `chatall-<req>-<agentId>` dan
   `replyTo` = ID permintaan asal; satu agen gagal = dilewati + warning
@@ -171,7 +171,7 @@ Aplikasi → Relay:
 Relay → Aplikasi:
 
 ```json
-{"type": "welcome", "relay": "suki-relay", "version": "1.0.0"}
+{"type": "welcome", "relay": "suki-relay", "version": "1.1.0"}
 {"type": "agent_message", "agentId": "ren", "text": "...", "messageId": "m1"}
 {"type": "agent_message", "agentId": "ren", "text": "...", "messageId": "chatall-a1-ren", "replyTo": "a1"}
 {"type": "agent_message_chunk", "agentId": "ren", "messageId": "m1", "chunk": "Halo "}
@@ -191,13 +191,13 @@ Endpoint HTTP: `GET /health` → `{"status":"ok","relay":"suki-relay",...}`.
 | Variabel | Default | Keterangan |
 |---|---|---|
 | `PORT` | `8787` | Port HTTP + WebSocket |
-| `JEROUTER_BASE_URL` | `https://je.jerouter.web.id` | Base URL Jerouter |
+| `JEROUTER_BASE_URL` | `https://gateway.dahono.com` | Base URL Dahono (tanpa akhiran /v1) |
 | `JEROUTER_API_KEY` | — | **Wajib di mode direct.** Jangan tulis di repo. |
-| `JEROUTER_MODEL` | `deepseek-unrestricted` | Model otak agen |
+| `JEROUTER_MODEL` | `dahono/auto` | Model otak agen |
 | `MCP_BASE_URL` | `https://mcp-kantor-suki.vercel.app/mcp` | Papan MCP (JSON-RPC) |
 | `MCP_TOKEN` | — | Opsional; tanpa token, tulis-balik dilewati |
-| `AUTO_MODE_INTERVAL_MS` | `600000` | Jeda sapuan Mode Otomatis (ms) |
-| `AUTO_CHAT_GAP_MS` | `5000` | Jeda antar ronde Obrolan Otomatis terus-menerus (ms) |
+| `AUTO_MODE_INTERVAL_MS` | `1800000` | Jeda sapuan Mode Otomatis (ms) |
+| `AUTO_CHAT_GAP_MS` | `5400000` | Jeda antar ronde Obrolan Otomatis terus-menerus (ms) |
 | `BRAIN_MODE` | `direct` | `direct` (produksi) atau `local-client` (uji lokal) |
 
 `AUTO_CHAT_INTERVAL_MS` (timer 5 menit, v2.2) sudah **tidak dipakai lagi**
@@ -208,11 +208,15 @@ Jerouter diganti dengan menjalankan `client.py` konektor Jerouter; key tetap
 di dalam surrogate exchange konektor dan tidak pernah muncul di kode/log
 relay. Jangan pakai mode ini di produksi.
 
-## Cadangan bila Jerouter mati
+## Cadangan bila Dahono mati
 
 Otak relay hanyalah panggilan `POST {BASE_URL}/v1/chat/completions` format
 OpenAI-compatible. Ganti penyedia = ganti 3 nilai di `/opt/suki-relay/.env`,
 tanpa ubah kode:
+
+> PENTING: `BASE_URL` jangan diakhiri `/v1` — relay menambahkan
+> `/v1/chat/completions` sendiri; base URL ber-akhiran `/v1` → HTTP 404
+> (kejadian 12 Des 2026).
 
 ```bash
 # Cadangan utama — Groq (gratis, daftar: https://console.groq.com)
@@ -224,6 +228,11 @@ JEROUTER_MODEL=openai/gpt-oss-120b
 JEROUTER_BASE_URL=https://openrouter.ai/api/v1
 JEROUTER_API_KEY=<redacted>
 JEROUTER_MODEL=google/gemma-4-31b-it:free
+
+# atau cadangan ketiga — Jerouter (daftar: https://je.jerouter.web.id)
+JEROUTER_BASE_URL=https://je.jerouter.web.id
+JEROUTER_API_KEY=<redacted>
+JEROUTER_MODEL=deepseek-unrestricted
 ```
 
 Lalu:
@@ -288,18 +297,87 @@ pasang reverse proxy bila ingin wss/HTTPS).
 ```bash
 cd relay
 npm install --no-audit --no-fund
-PORT=8787 BRAIN_MODE=local-client JEROUTER_MODEL=deepseek-unrestricted node server.js
+PORT=8787 BRAIN_MODE=local-client JEROUTER_MODEL=dahono/auto node server.js
 # terminal lain:
 node smoke-test.js   # npm test
 ```
 
 Smoke test mengirim chat ke Ren dan menunggu `agent_message` (timeout 120 dtk).
 
+## A2A (Agent2Agent v1.0.1) — jalur HTTP JSON-RPC + SSE
+
+Sejak relay **v1.2.0** / aplikasi **v2.6.0**, relay juga melayani protokol
+[A2A v1.0.1](https://a2a-protocol.org) sebagai jalur **tambahan** di samping
+WebSocket — port 8787 yang sama, tanpa port/proses baru. Relay hanya
+transport + registry kartu agen; tiap agen tetap "berpikir" lewat
+`askBrain`-nya sendiri (peer-to-peer, tanpa central brain). Mekanisme lama
+(chat/chat_all/handoff/SOP/gotong-royong/bounty) **tidak diubah**.
+
+**Default MATI** — WebSocket tetap jalur utama. Hidupkan dengan:
+
+```bash
+A2A_ENABLED=true node server.js
+```
+
+atau `A2A_ENABLED=true` di `.env` lalu restart relay (butuh izin Dirut).
+
+### Endpoint (bila A2A aktif)
+
+| Endpoint | Keterangan |
+| --- | --- |
+| `GET /.well-known/agent-card.json` | Kartu hub "Suki Relay" (ETag + `Cache-Control: max-age=300`, `If-None-Match` → 304) |
+| `GET /a2a/agents` | Daftar 20 agen (id, nama, role, grup) |
+| `GET /a2a/<slug>/agent-card.json` | Kartu satu agen (skills: `chat`, `handoff`, + skill grup) |
+| `POST /a2a/<slug>` | JSON-RPC 2.0 — wajib header `A2A-Version: 1.0` |
+
+Metode JSON-RPC: `SendMessage`, `SendStreamingMessage` (SSE),
+`GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`. Status task
+mengikuti `a2a.proto` (`TASK_STATE_WORKING`, `TASK_STATE_COMPLETED`,
+`TASK_STATE_FAILED`, `TASK_STATE_INPUT_REQUIRED`, …). Hasil dikembalikan
+sebagai Artifact, bukan Message. Body JSON-RPC dibatasi 1 MB (413 bila
+lebih). Task tersimpan di `suki.db` (tabel `a2a_tasks`/`a2a_messages`).
+
+Contoh (curl):
+
+```bash
+# Kartu hub
+curl http://localhost:8787/.well-known/agent-card.json
+
+# Kirim pesan ke Oyen (blocking; tanpa otak → TASK_STATE_FAILED yang jujur)
+curl -X POST http://localhost:8787/a2a/oyen \
+  -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' \
+  -d '{"jsonrpc":"2.0","id":"1","method":"SendMessage",
+       "params":{"message":{"messageId":"m1","role":"ROLE_USER",
+       "parts":[{"text":"Halo Oyen, sebutkan jobdeskmu singkat."}]}}}'
+```
+
+### Catatan & batasan v1 (jujur)
+
+- **Tanpa auth** di v1 — batas kepercayaan sama dengan WebSocket hari ini.
+- **Dedupe `SendMessage` berdasarkan messageId belum diimplementasikan**
+  (spec: MAY); pesan yang sama tidak tersimpan ganda di database
+  (`a2a_messages.id` = PRIMARY KEY).
+- **CancelTask tidak menghentikan panggilan model yang sedang berjalan.**
+- Push notification tidak didukung (`-32003`); extended agent card tidak
+  dikonfigurasi (`-32007`).
+- Deskripsi skill ketiga tiap agen diambil dari **kalimat JOBDESK**
+  di `rules.json` (bukan kalimat pertama rules — kalimat pertama rules
+  selalu paket ATURAN DASAR yang identik untuk semua agen).
+- Klien Android: `app/src/main/java/id/sukioffice/chat/data/A2aClient.kt`
+  (hand-rolled, OkHttp + org.json, tanpa dependensi baru). Saklar
+  "Pakai A2A (beta)" di Pengaturan → Relay; bila gagal, aplikasi
+  menampilkan pesan error — **tanpa fallback diam-diam ke WebSocket**.
+- Uji: `npm run test:a2a` (menyalakan server asli di port 18087, lalu
+  satu spawn lagi dengan A2A mati untuk membuktikan default OFF).
+  Dokumen desain + referensi: `docs-a2a/` di root repo.
+
 ## File
 
 - `server.js` — server WebSocket + `/health`, otak agen, handoff/SOP, tulis-balik, Mode Otomatis, Obrolan Otomatis, Chat Semua Agen
-- `agents.json` — 19 agen (id, nama, role, persona — disalin dari `Agent.kt` aplikasi)
+- `a2a.js` — lapisan A2A v1.0.1 (task store, JSON-RPC, SSE, kartu agen Suki, executor askBrain)
+- `agents.json` — 20 agen (id, nama, role, persona — disalin dari `Agent.kt` aplikasi)
 - `sop.json` — rantai handoff antar agen + pemicunya
 - `smoke-test.js` — client uji WS (`npm test`)
+- `smoke-test-a2a.js` — uji endpoint A2A + default OFF (`npm run test:a2a`)
 - `.env.example` — contoh env (placeholder saja, tanpa secret asli)
 - `suki-relay.service` — unit systemd

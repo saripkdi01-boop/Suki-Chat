@@ -100,7 +100,7 @@ fun GroupsScreen(container: AppContainer) {
                 )
             ) {
                 Text(
-                    text = "Grup adalah tampilan lokal dari 19 agen yang sama — switch di sini sama dengan switch di layar Agen.",
+                    text = "Grup adalah tampilan lokal dari 20 agen yang sama — switch di sini sama dengan switch di layar Agen.",
                     modifier = Modifier.padding(16.dp),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSecondaryContainer

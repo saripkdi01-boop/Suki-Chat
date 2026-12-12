@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -32,7 +33,8 @@ class ChatRepository(
     private val context: Context,
     private val store: AgentStore,
     private val secure: SecureStore,
-    private val relayClient: RelayClient
+    private val relayClient: RelayClient,
+    private val relayStore: RelayStore
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val file = File(context.filesDir, "chat_history.json")
@@ -47,6 +49,9 @@ class ChatRepository(
     private val pinnedFile = File(context.filesDir, "pinned_messages.json")
     private val _pinned = MutableStateFlow<List<ChatMessage>>(emptyList())
     val pinned: StateFlow<List<ChatMessage>> = _pinned.asStateFlow()
+    // Status terakhir jalur A2A (beta) — tampil di Pengaturan Relay.
+    private val _lastA2aStatus = MutableStateFlow("belum pernah dipakai")
+    val lastA2aStatus: StateFlow<String> = _lastA2aStatus.asStateFlow()
     private var saveJob: Job? = null
 
     // ID pesan yang sedang menunggu balasan lewat relay.
@@ -177,9 +182,21 @@ class ChatRepository(
         val agent = AgentRegistry.agents.find { it.id == agentId }
             ?: AgentRegistry.agents.first { it.id == "mario" }
         append(ChatMessage("user", userText, System.currentTimeMillis()))
-        // Jalur 1 — relay terhubung: pesan diteruskan ke agen yang dipilih
-        // lewat relay, balasan masuk lewat kolektor incoming dan ditambahkan
-        // saat tiba. (API key Jerouter dipegang relay di server, bukan aplikasi.)
+        // Jalur 1 — A2A (Agent2Agent v1.0.1, beta): bila saklar "Pakai A2A"
+        // hidup dan RELAY_URL terisi, pesan dikirim lewat HTTP JSON-RPC +
+        // SSE ke /a2a/<agen>. Gagal → pesan error di riwayat, TANPA
+        // fallback diam-diam ke WebSocket (supaya kegagalan A2A terlihat,
+        // bukan tertutup jalur lama). Relay juga harus A2A_ENABLED=true.
+        if (store.a2aEnabled.first()) {
+            val relayUrl = relayStore.relayUrl.first().trim()
+            if (relayUrl.isNotBlank()) {
+                return sendViaA2a(userText, agent)
+            }
+        }
+        // Jalur 2 — relay terhubung (WebSocket): pesan diteruskan ke agen
+        // yang dipilih lewat relay, balasan masuk lewat kolektor incoming
+        // dan ditambahkan saat tiba. (API key Dahono dipegang relay di
+        // server, bukan aplikasi.)
         if (relayClient.state.value is RelayState.Connected) {
             val messageId = "m-${System.currentTimeMillis()}"
             pendingRelay.add(messageId)
@@ -203,7 +220,7 @@ class ChatRepository(
             pendingRelay.remove(messageId)
             // sendChat gagal (socket putus di tengah jalan) — lanjut ke jalur langsung.
         }
-        // Jalur 2 — langsung ke Jerouter (tanpa relay).
+        // Jalur 3 — langsung ke Dahono (tanpa relay).
         val apiKey = secure.getApiKey()?.trim().orEmpty()
         if (apiKey.isBlank()) {
             append(
@@ -229,11 +246,71 @@ class ChatRepository(
         return result.map { }
     }
 
-    /** Kirim pesan owner ke SEMUA 19 agen lewat relay (mode "Semua agen").
+    /** Jalur A2A: kirim lewat HTTP JSON-RPC + SSE ke /a2a/<agen> (beta).
+     * Balasan streaming (snapshot task terakumulasi) masuk ke draf
+     * _streaming (bubble "mengetik"), pesan final masuk riwayat.
+     * Timeout 120 detik — sama dengan batas otak relay. Gagal → pesan
+     * error di riwayat + Result.failure, tanpa fallback ke WebSocket. */
+    private suspend fun sendViaA2a(userText: String, agent: Agent): Result<Unit> {
+        val httpBase = httpBaseFromRelayUrl(relayStore.relayUrl.first())
+        if (httpBase.isBlank()) {
+            val msg = "Maaf, RELAY_URL kosong — A2A butuh URL relay di Pengaturan."
+            append(ChatMessage("assistant", msg, System.currentTimeMillis()))
+            _lastA2aStatus.value = "gagal: RELAY_URL kosong"
+            return Result.failure(IllegalStateException(msg))
+        }
+        val messageId = "a2a-${System.currentTimeMillis()}"
+        _streaming.update { it + (messageId to ChatMessage("assistant", "", System.currentTimeMillis(), agent.name)) }
+        _lastA2aStatus.value = "mengirim ke ${agent.name}…"
+        return try {
+            val client = A2aClient(httpBase + "/a2a", agent.id)
+            val task = withTimeout(120_000L) {
+                client.sendStreamingMessage(userText) { snapshot ->
+                    val current = snapshot.artifacts.flatMap { it.partsText }.joinToString("").trim()
+                    if (current.isNotBlank()) {
+                        _streaming.update { map ->
+                            map + (messageId to ChatMessage("assistant", current, System.currentTimeMillis(), agent.name))
+                        }
+                    }
+                    _lastA2aStatus.value = "task ${snapshot.id}: ${snapshot.state}"
+                }
+            }
+            _streaming.update { it - messageId }
+            val finalText = task.artifacts.flatMap { it.partsText }.joinToString("").trim()
+            if (finalText.isNotBlank()) {
+                append(ChatMessage("assistant", finalText, System.currentTimeMillis(), agent.name))
+            }
+            _lastA2aStatus.value = "task ${task.id}: ${task.state}"
+            Result.success(Unit)
+        } catch (e: Exception) {
+            _streaming.update { it - messageId }
+            val reason = e.message ?: e.javaClass.simpleName
+            append(
+                ChatMessage(
+                    "assistant",
+                    "Maaf, A2A gagal: $reason",
+                    System.currentTimeMillis()
+                )
+            )
+            _lastA2aStatus.value = "gagal: $reason"
+            Result.failure(e)
+        }
+    }
+
+    /** ws://host:8787 → http://host:8787 ; wss:// → https:// ; buang slash akhir. */
+    private fun httpBaseFromRelayUrl(relayUrl: String): String {
+        var base = relayUrl.trim()
+        if (base.startsWith("ws://")) base = "http://" + base.removePrefix("ws://")
+        else if (base.startsWith("wss://")) base = "https://" + base.removePrefix("wss://")
+        else if (!base.startsWith("http://") && !base.startsWith("https://")) base = "http://$base"
+        return base.trimEnd('/')
+    }
+
+    /** Kirim pesan owner ke SEMUA 20 agen lewat relay (mode "Semua agen").
      * Balasan tiap agen masuk lewat kolektor incoming sebagai agent_message
      * (dengan replyTo = ID permintaan ini) dan tampil di feed dengan label
      * nama. Tanpa relay, mode ini tidak bisa jalan — tidak ada jalur
-     * langsung ke Jerouter untuk 19 agen sekaligus. */
+     * langsung ke Dahono untuk 20 agen sekaligus. */
     suspend fun sendAll(userText: String): Result<Unit> {
         append(ChatMessage("user", userText, System.currentTimeMillis()))
         if (relayClient.state.value is RelayState.Connected) {

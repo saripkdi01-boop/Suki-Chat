@@ -287,7 +287,7 @@ fun ChatScreen(container: AppContainer) {
                     Column {
                         Text("Suki Chat", style = MaterialTheme.typography.titleLarge)
                         Text(
-                            text = "19 agen Suki Office",
+                            text = "20 agen Suki Office",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

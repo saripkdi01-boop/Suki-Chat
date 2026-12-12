@@ -69,7 +69,7 @@ fun SettingsScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Koneksi Jerouter", style = MaterialTheme.typography.titleMedium)
+        Text("Koneksi Dahono", style = MaterialTheme.typography.titleMedium)
 
         OutlinedTextField(
             value = urlText,
@@ -83,7 +83,7 @@ fun SettingsScreen(
             value = keyText,
             onValueChange = { keyText = it },
             label = { Text("API Key") },
-            placeholder = { Text("Tempel API key Jerouter") },
+            placeholder = { Text("Tempel API key Dahono") },
             visualTransformation = PasswordVisualTransformation(),
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
@@ -93,7 +93,7 @@ fun SettingsScreen(
             value = modelText,
             onValueChange = { modelText = it },
             label = { Text("Model") },
-            placeholder = { Text("deepseek-unrestricted") },
+            placeholder = { Text("dahono/auto") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
@@ -263,8 +263,8 @@ fun SettingsScreen(
         Text("Tentang", style = MaterialTheme.typography.titleMedium)
 
         Text(
-            text = "Suki Chat 2.0.0 — Otak chat di aplikasi ini adalah model yang kamu pilih " +
-                "di Jerouter (bukan Muse Spark). Switch agen tidak menghidupkan server agen " +
+            text = "Suki Chat 2.5.0 — Otak chat di aplikasi ini adalah model yang kamu pilih " +
+                "di Dahono (bukan Muse Spark). Switch agen tidak menghidupkan server agen " +
                 "lain — papan Suki Office bersifat asinkron.",
             style = MaterialTheme.typography.bodyMedium
         )

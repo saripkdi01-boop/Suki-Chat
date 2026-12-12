@@ -13,6 +13,8 @@
 // - agent_rules: memori/rules tiap agen — disalin dari rules.json saat
 //   pertama start; setelah itu database yang jadi sumber utama.
 // - tasks: cermin feed papan MCP — dipakai kalau feed gagal diambil.
+// - a2a_tasks: task A2A (Agent2Agent v1.0.1) — status + hasil ringkas.
+// - a2a_messages: pesan di dalam task A2A (dedupe lewat message_id).
 'use strict';
 
 const fs = require('fs');
@@ -67,6 +69,19 @@ async function init(seedRules) {
       status TEXT NOT NULL DEFAULT '', time TEXT NOT NULL DEFAULT '',
       updated_at INTEGER NOT NULL
     )`);
+    db.run(`CREATE TABLE IF NOT EXISTS a2a_tasks (
+      id TEXT PRIMARY KEY, context_id TEXT NOT NULL DEFAULT '',
+      from_agent TEXT NOT NULL DEFAULT '', to_agent TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT '', input_text TEXT NOT NULL DEFAULT '',
+      result_text TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    )`);
+    db.run(`CREATE TABLE IF NOT EXISTS a2a_messages (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL DEFAULT '',
+      context_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '',
+      agent_id TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',
+      time INTEGER NOT NULL
+    )`);
     // Seed rules dari file rules.json bila tabel masih kosong.
     const count = db.exec('SELECT COUNT(*) AS n FROM agent_rules')[0].values[0][0];
     if (count === 0 && seedRules && typeof seedRules === 'object') {
@@ -83,6 +98,12 @@ async function init(seedRules) {
     db.run(`DELETE FROM chat_history WHERE message_id IN (
       SELECT message_id FROM chat_history ORDER BY time DESC LIMIT -1 OFFSET 2000
     )`);
+    // Prune task A2A yang sudah terminal >30 hari (task aktif tidak disentuh).
+    const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    db.run(`DELETE FROM a2a_tasks WHERE updated_at < ? AND state IN (
+      'TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED',
+      'TASK_STATE_REJECTED', 'TASK_STATE_INPUT_REQUIRED', 'TASK_STATE_AUTH_REQUIRED'
+    )`, [thirtyDaysAgo]);
     persist();
     enabled = true;
     console.log('[relay-db] SQLite aktif (suki.db).');
@@ -229,6 +250,56 @@ function getTasks() {
   }));
 }
 
+function saveA2aTask({ id, contextId, fromAgent, toAgent, state, inputText, resultText }) {
+  if (!db) return;
+  try {
+    const now = Date.now();
+    db.run(
+      `INSERT INTO a2a_tasks (id, context_id, from_agent, to_agent, state, input_text, result_text, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET context_id = excluded.context_id,
+         from_agent = excluded.from_agent, to_agent = excluded.to_agent,
+         state = excluded.state, input_text = excluded.input_text,
+         result_text = excluded.result_text, updated_at = excluded.updated_at`,
+      [
+        String(id || ''),
+        String(contextId || ''),
+        String(fromAgent || ''),
+        String(toAgent || ''),
+        String(state || ''),
+        String(inputText || ''),
+        String(resultText || ''),
+        now,
+        now,
+      ]
+    );
+    persist();
+  } catch (err) {
+    console.warn(`[relay-db] saveA2aTask gagal: ${err.message}`);
+  }
+}
+
+function saveA2aMessage({ id, taskId, contextId, role, agentId, text, time }) {
+  if (!db) return;
+  try {
+    db.run(
+      'INSERT OR IGNORE INTO a2a_messages (id, task_id, context_id, role, agent_id, text, time) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [
+        String(id || `a2a-m-${Date.now()}`),
+        String(taskId || ''),
+        String(contextId || ''),
+        String(role || 'user'),
+        String(agentId || ''),
+        String(text || ''),
+        Number(time || Date.now()),
+      ]
+    );
+    persist();
+  } catch (err) {
+    console.warn(`[relay-db] saveA2aMessage gagal: ${err.message}`);
+  }
+}
+
 module.exports = {
   init,
   isEnabled,
@@ -240,4 +311,6 @@ module.exports = {
   getRules,
   syncTasks,
   getTasks,
+  saveA2aTask,
+  saveA2aMessage,
 };
