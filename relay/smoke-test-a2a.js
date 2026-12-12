@@ -137,11 +137,11 @@ async function main() {
     return;
   }
 
-  // (1) /health: versi 1.2.0, a2aEnabled true.
+  // (1) /health: versi 1.3.0, a2aEnabled true.
   const health = await httpJson('GET', `${BASE}/health`);
   check(
-    'GET /health: version 1.2.0, a2aEnabled true',
-    health.status === 200 && health.json && health.json.version === '1.2.0' && health.json.a2aEnabled === true,
+    'GET /health: version 1.3.0, a2aEnabled true',
+    health.status === 200 && health.json && health.json.version === '1.3.0' && health.json.a2aEnabled === true,
     `status=${health.status} body=${health.raw.slice(0, 200)}`
   );
 

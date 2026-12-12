@@ -2,6 +2,7 @@ package id.sukioffice.chat.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -9,6 +10,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -168,6 +170,9 @@ class A2aException(
  * Semua fungsi jaringan bersifat `suspend` dan dijalankan di [Dispatchers.IO] sehingga aman
  * dipanggil dari main thread Android tanpa ketergantungan Android SDK.
  *
+ * Mendukung reconnect SSE otomatis via `SubscribeToTask` + header `Last-Event-ID` dan
+ * refresh agent card sekali saat server menjawab HTTP 401 (rilis Suki Chat 2.7.0).
+ *
  * @property baseUrl URL dasar server A2A (mis. `https://relay.example.com/a2a`).
  * @property agentSlug Slug agent tujuan (mis. `yoga`); digabung ke [baseUrl] membentuk endpoint.
  * @property apiKey Kunci otorisasi opsional (dikirim via header `Authorization: Bearer` atau header API key dari card).
@@ -200,13 +205,16 @@ class A2aClient(
     /**
      * Mengambil dan mem-parsing Agent Card v1.0.1 dari `{endpoint}/agent-card.json`
      * (dengan fallback ke `{endpoint}/.well-known/agent-card.json` bila mendapat HTTP 404).
+     *
+     * Fungsi ini dipakai sebagai refresh card sekali saat request lain mendapat HTTP 401;
+     * pemanggilan card di sini sendiri tidak memicu refresh ulang (tanpa loop).
      */
     suspend fun fetchAgentCard(): A2aAgentCard = withContext(Dispatchers.IO) {
         val primaryUrl = "$endpoint/agent-card.json"
-        var rawBody = executeGetCard(primaryUrl, allowNotFoundFallback = true)
+        var rawBody = executeGetCard(primaryUrl, allowNotFoundFallback = true, allowCardRefreshOn401 = false)
         if (rawBody == null) {
             val wellKnownUrl = "$endpoint/.well-known/agent-card.json"
-            rawBody = executeGetCard(wellKnownUrl, allowNotFoundFallback = false)
+            rawBody = executeGetCard(wellKnownUrl, allowNotFoundFallback = false, allowCardRefreshOn401 = false)
                 ?: throw A2aException("Agent Card tidak ditemukan di $primaryUrl maupun $wellKnownUrl")
         }
 
@@ -251,6 +259,10 @@ class A2aClient(
      * Setiap event `data:` pada SSE di-parse sebagai envelope JSON-RPC dan diteruskan ke [onEvent]
      * sebagai snapshot [A2aTask] terbaru (terakumulasi untuk `statusUpdate` dan `artifactUpdate`).
      *
+     * Bila koneksi putus sebelum task mencapai state terminal, stream disambung ulang
+     * otomatis via `SubscribeToTask` dengan header `Last-Event-ID` (maksimal 3 kali,
+     * backoff eksponensial dari nilai `retry:` server).
+     *
      * @param text Isi pesan teks pengguna.
      * @param onEvent Callback yang dipanggil setiap kali event streaming diterima.
      * @return Snapshot [A2aTask] terakhir saat stream ditutup.
@@ -279,6 +291,30 @@ class A2aClient(
         taskId = taskId,
         onEvent = onEvent
     )
+
+    /**
+     * Membuka stream SSE untuk task yang sudah ada melalui operasi JSON-RPC `SubscribeToTask`.
+     *
+     * Server mengirim snapshot task awal, lalu me-replay event dengan nomor urut lebih
+     * besar dari header `Last-Event-ID` terakhir bila koneksi sempat putus. Sama seperti
+     * [sendStreamingMessage], koneksi yang putus sebelum task mencapai state terminal
+     * disambung ulang otomatis (maksimal 3 kali) dengan backoff dari nilai `retry:` server.
+     *
+     * @param taskId ID task yang sudah ada di server.
+     * @param onEvent Callback yang dipanggil setiap kali event streaming diterima.
+     * @return Snapshot [A2aTask] terakhir saat stream ditutup.
+     */
+    suspend fun subscribeToTaskStream(
+        taskId: String,
+        onEvent: (A2aTask) -> Unit
+    ): A2aTask = withContext(Dispatchers.IO) {
+        val accumulator = StreamingAccumulator()
+        runSseSession(
+            buildInitialRequest = { buildSubscribeToTaskRequest(taskId, null) },
+            accumulator = accumulator,
+            onEvent = onEvent
+        )
+    }
 
     /**
      * Mengambil kondisi terbaru suatu task melalui operasi JSON-RPC `GetTask`.
@@ -332,6 +368,11 @@ class A2aClient(
 
     // --- Implementasi internal HTTP, JSON-RPC, SSE, dan parsing ---
 
+    /**
+     * Inti pengiriman pesan streaming: membuka `SendStreamingMessage`, lalu bila koneksi
+     * putus sebelum task mencapai state terminal, menyambung ulang via `SubscribeToTask`
+     * (lihat [runSseSession]).
+     */
     private suspend fun streamMessageInternal(
         text: String,
         contextId: String?,
@@ -344,80 +385,236 @@ class A2aClient(
             taskId = taskId,
             returnImmediately = false
         )
-        val rpcUrl = currentRpcUrl()
-        val requestBody = buildJsonRpcEnvelope(METHOD_SEND_STREAMING_MESSAGE, params)
-            .toString()
-            .toRequestBody(JSON_MEDIA_TYPE)
+        val accumulator = StreamingAccumulator()
+        runSseSession(
+            buildInitialRequest = {
+                val requestBody = buildJsonRpcEnvelope(METHOD_SEND_STREAMING_MESSAGE, params)
+                    .toString()
+                    .toRequestBody(JSON_MEDIA_TYPE)
+                baseRequestBuilder(currentRpcUrl())
+                    .header("Accept", SSE_CONTENT_TYPE)
+                    .post(requestBody)
+                    .build()
+            },
+            accumulator = accumulator,
+            onEvent = onEvent
+        )
+    }
 
-        val request = baseRequestBuilder(rpcUrl)
-            .header("Accept", SSE_CONTENT_TYPE)
-            .post(requestBody)
-            .build()
-
-        val call = httpClient.newCall(request)
-        val jobHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) call.cancel()
-        }
-
-        try {
-            call.execute().use { response ->
-                if (!response.isSuccessful) {
-                    val errorBody = response.body?.string().orEmpty()
-                    throwHttpOrJsonRpcException(response.code, errorBody)
+    /**
+     * Menjalankan satu sesi SSE sampai task mencapai state terminal, dengan reconnect
+     * otomatis bila koneksi putus di tengah jalan.
+     *
+     * Percobaan pertama memakai [buildInitialRequest]; setiap reconnect memakai
+     * `SubscribeToTask` dengan taskId dari [accumulator] dan header `Last-Event-ID`
+     * berisi id event SSE terakhir yang diterima, sehingga server me-replay event yang
+     * terlewat setelah snapshot task awal. Bila accumulator belum menerima event apa
+     * pun (taskId belum diketahui), request awal diulang.
+     *
+     * Delay antar reconnect mengikuti nilai `retry:` terakhir dari server (default
+     * [DEFAULT_SSE_RETRY_DELAY_MS]) dengan backoff eksponensial sampai
+     * [MAX_SSE_RETRY_DELAY_MS]; maksimal [MAX_SSE_RECONNECT_ATTEMPTS] kali reconnect.
+     * Stream yang berakhir normal dengan task terminal langsung dikembalikan tanpa reconnect.
+     */
+    private suspend fun runSseSession(
+        buildInitialRequest: () -> Request,
+        accumulator: StreamingAccumulator,
+        onEvent: (A2aTask) -> Unit
+    ): A2aTask {
+        val session = SseSessionState()
+        var reconnectAttempts = 0
+        while (true) {
+            coroutineContext.ensureActive()
+            val buildRequest: () -> Request = if (reconnectAttempts == 0) {
+                buildInitialRequest
+            } else {
+                val taskId = accumulator.latestTask?.id
+                if (taskId != null) {
+                    { buildSubscribeToTaskRequest(taskId, session.lastEventId) }
+                } else {
+                    buildInitialRequest
                 }
+            }
 
-                val body = response.body
-                    ?: throw A2aException("Body respons streaming kosong", A2aException.CODE_INVALID_AGENT_RESPONSE)
+            var ioFailure: IOException? = null
+            try {
+                executeSseAttempt(buildRequest, accumulator, onEvent, session)
+            } catch (e: IOException) {
+                coroutineContext.ensureActive()
+                ioFailure = e
+            }
 
-                val state = StreamingAccumulator()
-                val eventDataBuffer = StringBuilder()
-
-                body.source().use { source ->
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val line = source.readUtf8Line() ?: break
-
-                        when {
-                            // Baris kosong menandai akhir satu event SSE
-                            line.isEmpty() -> {
-                                if (eventDataBuffer.isNotEmpty()) {
-                                    processSseDataLine(eventDataBuffer.toString(), state, onEvent)
-                                    eventDataBuffer.setLength(0)
-                                }
-                            }
-                            line.startsWith(":") -> {
-                                // Komentar/keep-alive SSE, abaikan
-                            }
-                            line.startsWith("data:") -> {
-                                val payload = line.substring(5).let {
-                                    if (it.startsWith(" ")) it.substring(1) else it
-                                }
-                                if (eventDataBuffer.isNotEmpty()) {
-                                    eventDataBuffer.append('\n')
-                                }
-                                eventDataBuffer.append(payload)
-                            }
-                            // Field SSE lain (event:, id:, retry:) tidak mengubah JSON-RPC envelope
-                        }
-                    }
+            val task = accumulator.latestTask
+            if (task != null && A2aTaskState.isTerminal(task.state)) {
+                return task
+            }
+            if (reconnectAttempts >= MAX_SSE_RECONNECT_ATTEMPTS) {
+                if (ioFailure != null) {
+                    throw A2aException(
+                        "Koneksi streaming A2A gagal: ${ioFailure.message ?: "IO error"}",
+                        A2aException.CODE_UNKNOWN,
+                        ioFailure
+                    )
                 }
-
-                // Pastikan sisa buffer di akhir stream tetap diproses bila server menutup tanpa newline ganda
-                if (eventDataBuffer.isNotEmpty()) {
-                    processSseDataLine(eventDataBuffer.toString(), state, onEvent)
+                if (task == null) {
+                    throw A2aException(
+                        "Stream SSE selesai tanpa event A2A yang valid " +
+                            "(reconnect habis setelah $MAX_SSE_RECONNECT_ATTEMPTS percobaan)",
+                        A2aException.CODE_INVALID_AGENT_RESPONSE
+                    )
                 }
-
-                state.latestTask ?: throw A2aException(
-                    "Stream SSE selesai tanpa event A2A yang valid",
-                    A2aException.CODE_INVALID_AGENT_RESPONSE
+                throw A2aException(
+                    "Stream SSE terputus sebelum task mencapai state terminal " +
+                        "(reconnect habis setelah $MAX_SSE_RECONNECT_ATTEMPTS percobaan)",
+                    A2aException.CODE_UNKNOWN
                 )
             }
-        } catch (e: IOException) {
-            coroutineContext.ensureActive()
-            throw A2aException("Koneksi streaming A2A gagal: ${e.message ?: "IO error"}", A2aException.CODE_UNKNOWN, e)
-        } finally {
-            jobHandle?.dispose()
+
+            delay(session.retryDelayMs)
+            session.retryDelayMs = minOf(session.retryDelayMs * 2, MAX_SSE_RETRY_DELAY_MS)
+            reconnectAttempts++
         }
+    }
+
+    /**
+     * Satu percobaan koneksi SSE: mengeksekusi request dari [buildRequest] dan membaca
+     * stream sampai EOF (lihat [readSseStream]).
+     *
+     * Bila server menjawab HTTP 401 dan [apiKey] tersedia, agent card di-fetch ulang
+     * sekali (memperbarui [resolvedApiKeyHeaderName]) lalu request yang sama diulang
+     * sekali; 401 berikutnya dilempar sebagai error biasa. Satu sesi [runSseSession]
+     * hanya melakukan refresh card ini sekali ([SseSessionState.cardRefreshedFor401]).
+     *
+     * [IOException] dari koneksi dibiarkan naik ke [runSseSession] untuk di-reconnect;
+     * error protokol ([A2aException]) tidak di-reconnect.
+     */
+    private suspend fun executeSseAttempt(
+        buildRequest: () -> Request,
+        accumulator: StreamingAccumulator,
+        onEvent: (A2aTask) -> Unit,
+        session: SseSessionState
+    ) {
+        var request = buildRequest()
+        var retried401 = false
+        while (true) {
+            var needs401Retry = false
+            val call = httpClient.newCall(request)
+            val jobHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            try {
+                call.execute().use { response ->
+                    if (response.code == 401 && !retried401 && !session.cardRefreshedFor401
+                        && apiKey?.isNotBlank() == true
+                    ) {
+                        retried401 = true
+                        session.cardRefreshedFor401 = true
+                        needs401Retry = true
+                        return@use
+                    }
+                    if (!response.isSuccessful) {
+                        val errorBody = response.body?.string().orEmpty()
+                        throwHttpOrJsonRpcException(response.code, errorBody)
+                    }
+                    val body = response.body
+                        ?: throw A2aException(
+                            "Body respons streaming kosong",
+                            A2aException.CODE_INVALID_AGENT_RESPONSE
+                        )
+                    readSseStream(body, accumulator, onEvent, session)
+                }
+            } finally {
+                jobHandle?.dispose()
+            }
+            if (needs401Retry) {
+                fetchAgentCard()
+                request = buildRequest()
+                continue
+            }
+            return
+        }
+    }
+
+    /**
+     * Membaca frame SSE dari [body] baris demi baris sampai EOF.
+     *
+     * Baris `id:` memperbarui [SseSessionState.lastEventId], baris `retry:` memperbarui
+     * [SseSessionState.retryDelayMs] (hanya nilai positif), komentar `:` (mis. `: ping`)
+     * diabaikan, dan blok `data:` yang diakhiri baris kosong diteruskan ke
+     * [processSseDataLine].
+     */
+    private suspend fun readSseStream(
+        body: ResponseBody,
+        accumulator: StreamingAccumulator,
+        onEvent: (A2aTask) -> Unit,
+        session: SseSessionState
+    ) {
+        val eventDataBuffer = StringBuilder()
+        body.source().use { source ->
+            while (true) {
+                coroutineContext.ensureActive()
+                val line = source.readUtf8Line() ?: break
+                when {
+                    // Baris kosong menandai akhir satu event SSE
+                    line.isEmpty() -> {
+                        if (eventDataBuffer.isNotEmpty()) {
+                            processSseDataLine(eventDataBuffer.toString(), accumulator, onEvent)
+                            eventDataBuffer.setLength(0)
+                        }
+                    }
+                    line.startsWith(":") -> {
+                        // Komentar/keep-alive SSE (mis. ": ping"), abaikan
+                    }
+                    line.startsWith("data:") -> {
+                        val payload = line.substring(5).let {
+                            if (it.startsWith(" ")) it.substring(1) else it
+                        }
+                        if (eventDataBuffer.isNotEmpty()) {
+                            eventDataBuffer.append('\n')
+                        }
+                        eventDataBuffer.append(payload)
+                    }
+                    line.startsWith("id:") -> {
+                        // ID event terakhir; dikirim sebagai Last-Event-ID saat reconnect
+                        line.substring(3).trim().takeIf { it.isNotEmpty() }?.let {
+                            session.lastEventId = it
+                        }
+                    }
+                    line.startsWith("retry:") -> {
+                        // Server boleh mengubah delay reconnect; hanya terima nilai positif
+                        line.substring(6).trim().toLongOrNull()?.takeIf { it > 0 }?.let {
+                            session.retryDelayMs = it
+                        }
+                    }
+                    // Field SSE lain (event:) tidak mengubah envelope JSON-RPC
+                }
+            }
+        }
+
+        // Pastikan sisa buffer di akhir stream tetap diproses bila server menutup tanpa newline ganda
+        if (eventDataBuffer.isNotEmpty()) {
+            processSseDataLine(eventDataBuffer.toString(), accumulator, onEvent)
+        }
+    }
+
+    /**
+     * Membangun request JSON-RPC `SubscribeToTask` untuk menyambung stream task yang
+     * sudah ada, dengan header HTTP `Last-Event-ID` bila [lastEventId] diketahui.
+     */
+    private fun buildSubscribeToTaskRequest(taskId: String, lastEventId: String?): Request {
+        val params = JSONObject().apply {
+            put("id", taskId)
+            putTenantIfPresent(this)
+        }
+        val requestBody = buildJsonRpcEnvelope(METHOD_SUBSCRIBE_TO_TASK, params)
+            .toString()
+            .toRequestBody(JSON_MEDIA_TYPE)
+        val builder = baseRequestBuilder(currentRpcUrl())
+            .header("Accept", SSE_CONTENT_TYPE)
+        if (!lastEventId.isNullOrBlank()) {
+            builder.header(HEADER_LAST_EVENT_ID, lastEventId)
+        }
+        return builder.post(requestBody).build()
     }
 
     private fun processSseDataLine(
@@ -441,69 +638,125 @@ class A2aClient(
         onEvent(updatedTask)
     }
 
-    private suspend fun executeGetCard(url: String, allowNotFoundFallback: Boolean): String? {
-        val request = baseRequestBuilder(url)
-            .header("Accept", JSON_CONTENT_TYPE)
-            .get()
-            .build()
+    /**
+     * Mengambil body Agent Card dari [url]; mengembalikan `null` bila server menjawab
+     * HTTP 404 dan [allowNotFoundFallback] bernilai `true`.
+     *
+     * Bila server menjawab HTTP 401 dan [apiKey] tersedia dan [allowCardRefreshOn401]
+     * bernilai `true`, agent card di-fetch ulang sekali lalu request diulang sekali.
+     * [fetchAgentCard] selalu memanggil fungsi ini dengan [allowCardRefreshOn401] =
+     * `false` agar refresh card tidak memanggil dirinya sendiri (loop).
+     */
+    private suspend fun executeGetCard(
+        url: String,
+        allowNotFoundFallback: Boolean,
+        allowCardRefreshOn401: Boolean = true
+    ): String? {
+        var retried401 = false
+        while (true) {
+            val request = baseRequestBuilder(url)
+                .header("Accept", JSON_CONTENT_TYPE)
+                .get()
+                .build()
 
-        val call = httpClient.newCall(request)
-        val jobHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) call.cancel()
-        }
-
-        return try {
-            call.execute().use { response ->
-                val bodyText = response.body?.string().orEmpty()
-                if (response.code == 404 && allowNotFoundFallback) {
-                    return@use null
-                }
-                if (!response.isSuccessful) {
-                    throwHttpOrJsonRpcException(response.code, bodyText)
-                }
-                bodyText
+            val call = httpClient.newCall(request)
+            val jobHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
             }
-        } catch (e: IOException) {
-            coroutineContext.ensureActive()
-            throw A2aException("Gagal mengambil Agent Card: ${e.message ?: "IO error"}", A2aException.CODE_UNKNOWN, e)
-        } finally {
-            jobHandle?.dispose()
+
+            var needs401Retry = false
+            val result: String? = try {
+                call.execute().use { response ->
+                    val bodyText = response.body?.string().orEmpty()
+                    if (response.code == 401 && allowCardRefreshOn401 && !retried401
+                        && apiKey?.isNotBlank() == true
+                    ) {
+                        retried401 = true
+                        needs401Retry = true
+                        null
+                    } else if (response.code == 404 && allowNotFoundFallback) {
+                        null
+                    } else {
+                        if (!response.isSuccessful) {
+                            throwHttpOrJsonRpcException(response.code, bodyText)
+                        }
+                        bodyText
+                    }
+                }
+            } catch (e: IOException) {
+                coroutineContext.ensureActive()
+                throw A2aException("Gagal mengambil Agent Card: ${e.message ?: "IO error"}", A2aException.CODE_UNKNOWN, e)
+            } finally {
+                jobHandle?.dispose()
+            }
+
+            if (needs401Retry) {
+                fetchAgentCard()
+                continue
+            }
+            return result
         }
     }
 
+    /**
+     * Menjalankan satu panggilan JSON-RPC dan mengembalikan objek `result`.
+     *
+     * Bila server menjawab HTTP 401 dan [apiKey] tersedia, agent card di-fetch ulang
+     * sekali (memperbarui [resolvedApiKeyHeaderName] dan [resolvedRpcUrl]) lalu request
+     * yang sama diulang sekali; 401 berikutnya dilempar sebagai error biasa.
+     */
     private suspend fun executeJsonRpc(method: String, params: JSONObject): JSONObject {
-        val rpcUrl = currentRpcUrl()
-        val envelope = buildJsonRpcEnvelope(method, params)
-        val requestBody = envelope.toString().toRequestBody(JSON_MEDIA_TYPE)
+        var retried401 = false
+        while (true) {
+            val rpcUrl = currentRpcUrl()
+            val envelope = buildJsonRpcEnvelope(method, params)
+            val requestBody = envelope.toString().toRequestBody(JSON_MEDIA_TYPE)
 
-        val request = baseRequestBuilder(rpcUrl)
-            .header("Accept", JSON_CONTENT_TYPE)
-            .post(requestBody)
-            .build()
+            val request = baseRequestBuilder(rpcUrl)
+                .header("Accept", JSON_CONTENT_TYPE)
+                .post(requestBody)
+                .build()
 
-        val call = httpClient.newCall(request)
-        val jobHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) call.cancel()
-        }
-
-        return try {
-            call.execute().use { response ->
-                val rawBody = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throwHttpOrJsonRpcException(response.code, rawBody)
-                }
-                val json = parseJsonObject(rawBody)
-                throwIfJsonRpcError(json)
-                json.optJSONObject("result") ?: throw A2aException(
-                    "Respons JSON-RPC untuk $method tidak memiliki objek 'result'",
-                    A2aException.CODE_INVALID_AGENT_RESPONSE
-                )
+            val call = httpClient.newCall(request)
+            val jobHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
             }
-        } catch (e: IOException) {
-            coroutineContext.ensureActive()
-            throw A2aException("Panggilan JSON-RPC $method gagal: ${e.message ?: "IO error"}", A2aException.CODE_UNKNOWN, e)
-        } finally {
-            jobHandle?.dispose()
+
+            var needs401Retry = false
+            val result: JSONObject? = try {
+                call.execute().use { response ->
+                    if (response.code == 401 && !retried401 && apiKey?.isNotBlank() == true) {
+                        retried401 = true
+                        needs401Retry = true
+                        null
+                    } else {
+                        val rawBody = response.body?.string().orEmpty()
+                        if (!response.isSuccessful) {
+                            throwHttpOrJsonRpcException(response.code, rawBody)
+                        }
+                        val json = parseJsonObject(rawBody)
+                        throwIfJsonRpcError(json)
+                        json.optJSONObject("result") ?: throw A2aException(
+                            "Respons JSON-RPC untuk $method tidak memiliki objek 'result'",
+                            A2aException.CODE_INVALID_AGENT_RESPONSE
+                        )
+                    }
+                }
+            } catch (e: IOException) {
+                coroutineContext.ensureActive()
+                throw A2aException("Panggilan JSON-RPC $method gagal: ${e.message ?: "IO error"}", A2aException.CODE_UNKNOWN, e)
+            } finally {
+                jobHandle?.dispose()
+            }
+
+            if (needs401Retry) {
+                fetchAgentCard()
+                continue
+            }
+            return result ?: throw A2aException(
+                "Respons JSON-RPC untuk $method tidak memiliki objek 'result'",
+                A2aException.CODE_INVALID_AGENT_RESPONSE
+            )
         }
     }
 
@@ -883,6 +1136,22 @@ class A2aClient(
         }
     }
 
+    /**
+     * State sesi SSE yang dipertahankan sepanjang reconnect dalam satu [runSseSession].
+     *
+     * @property lastEventId ID event SSE terakhir dari baris `id:`; dikirim sebagai
+     * header `Last-Event-ID` saat reconnect via `SubscribeToTask`.
+     * @property retryDelayMs Delay reconnect (ms) dari baris `retry:` terakhir; default
+     * [DEFAULT_SSE_RETRY_DELAY_MS].
+     * @property cardRefreshedFor401 Apakah agent card sudah di-fetch ulang sekali karena
+     * HTTP 401 dalam sesi ini.
+     */
+    private class SseSessionState {
+        var lastEventId: String? = null
+        var retryDelayMs: Long = A2aClient.DEFAULT_SSE_RETRY_DELAY_MS
+        var cardRefreshedFor401: Boolean = false
+    }
+
     companion object {
         private const val CONNECT_TIMEOUT_SECONDS = 15L
         private const val A2A_WIRE_VERSION = "1.0"
@@ -896,9 +1165,18 @@ class A2aClient(
         // Nama method JSON-RPC v1.0.1 wajib PascalCase
         private const val METHOD_SEND_MESSAGE = "SendMessage"
         private const val METHOD_SEND_STREAMING_MESSAGE = "SendStreamingMessage"
+        private const val METHOD_SUBSCRIBE_TO_TASK = "SubscribeToTask"
         private const val METHOD_GET_TASK = "GetTask"
         private const val METHOD_LIST_TASKS = "ListTasks"
         private const val METHOD_CANCEL_TASK = "CancelTask"
+
+        private const val HEADER_LAST_EVENT_ID = "Last-Event-ID"
+
+        // Reconnect SSE: delay awal (ms) bila server tidak mengirim `retry:`,
+        // batas atas backoff eksponensial, dan jumlah maksimal reconnect per sesi
+        private const val DEFAULT_SSE_RETRY_DELAY_MS = 1000L
+        private const val MAX_SSE_RETRY_DELAY_MS = 30_000L
+        private const val MAX_SSE_RECONNECT_ATTEMPTS = 3
 
         const val ROLE_USER = "ROLE_USER"
         const val ROLE_AGENT = "ROLE_AGENT"
