@@ -1,11 +1,15 @@
-// Suki Relay v1.0.0 — WebSocket always-on untuk 19 agen Suki Office.
+// Suki Relay v1.1.0 — WebSocket always-on untuk 20 agen Suki Office.
 //
 // Peran relay: menjadi jalur LIVE antara aplikasi Suki Chat dan otak tiap agen
-// (model lewat Jerouter). Papan MCP Suki Office tetap catatan resmi yang
+// (model lewat Dahono). Papan MCP Suki Office tetap catatan resmi yang
 // asinkron (tugas -> laporan); relay TIDAK menggantikannya, hanya menulis
 // balik ringkasan aktivitas ke papan lewat lapor_aktivitas.
 //
 // Konfigurasi HANYA via environment variable (lihat .env.example).
+// PENTING: JEROUTER_BASE_URL TIDAK BOLEH berakhiran /v1 — kode menambahkan
+// /v1/chat/completions sendiri (12 Des 2026: base URL ber-akhiran /v1
+// membuat URL dobel /v1/v1/chat/completions -> HTTP 404). Guard di bawah
+// membuang akhiran /v1 bila ada, supaya kesalahan itu tidak terulang.
 // Secret (JEROUTER_API_KEY, MCP_TOKEN) TIDAK PERNAH ditulis ke log.
 
 'use strict';
@@ -17,27 +21,32 @@ const { execFile } = require('child_process');
 const WebSocket = require('ws');
 const relayDb = require('./db');
 const backup = require('./backup');
+const a2a = require('./a2a');
 
 // ---------------------------------------------------------------- konfigurasi
 const PORT = Number(process.env.PORT || 8787);
-const JEROUTER_BASE_URL = (process.env.JEROUTER_BASE_URL || 'https://je.jerouter.web.id').replace(/\/$/, '');
+const JEROUTER_BASE_URL = (process.env.JEROUTER_BASE_URL || 'https://gateway.dahono.com').replace(/\/v1\/?$/, '').replace(/\/$/, '');
 const JEROUTER_API_KEY = process.env.JEROUTER_API_KEY || '';
-const JEROUTER_MODEL = process.env.JEROUTER_MODEL || 'deepseek-unrestricted';
+const JEROUTER_MODEL = process.env.JEROUTER_MODEL || 'dahono/auto';
 const MCP_BASE_URL = (process.env.MCP_BASE_URL || 'https://mcp-kantor-suki.vercel.app/mcp').replace(/\/$/, '');
 // Feed publik ada di root server MCP (.../feed), BUKAN di bawah .../mcp
 // (sesuai McpBoardClient.kt di aplikasi). MCP_FEED_URL boleh menimpa bila perlu.
 const MCP_FEED_URL = (process.env.MCP_FEED_URL || MCP_BASE_URL.replace(/\/mcp$/, '')).replace(/\/$/, '') + '/feed';
 const MCP_TOKEN = process.env.MCP_TOKEN || '';
-const AUTO_MODE_INTERVAL_MS = Number(process.env.AUTO_MODE_INTERVAL_MS || 600000);
+const AUTO_MODE_INTERVAL_MS = Number(process.env.AUTO_MODE_INTERVAL_MS || 1800000);
 // v2.2.1: AUTO_CHAT_INTERVAL_MS TIDAK LAGI DIPAKAI — loop obrolan kini
 // terus-menerus (ronde berikutnya dijadwalkan begitu ronde selesai, jeda
 // AUTO_CHAT_GAP_MS). Variabel dipertahankan supaya .env lama tidak error.
 const AUTO_CHAT_INTERVAL_MS = Number(process.env.AUTO_CHAT_INTERVAL_MS || 300000);
-const AUTO_CHAT_GAP_MS = Number(process.env.AUTO_CHAT_GAP_MS || 5000);
+const AUTO_CHAT_GAP_MS = Number(process.env.AUTO_CHAT_GAP_MS || 5400000);
 const BRAIN_MODE = (process.env.BRAIN_MODE || 'direct').toLowerCase();
 const JEROUTER_CLIENT_PY = '/home/hatch/workspace/custom-connectors/custom.jerouter/bin/client.py';
+// A2A (Agent2Agent v1.0.1): lapisan HTTP JSON-RPC + SSE TAMBAHAN di samping
+// WebSocket, di port yang sama. Default MATI (WS tetap jalur utama);
+// hidupkan dengan A2A_ENABLED=true. Tanpa auth di v1.
+const A2A_ENABLED = process.env.A2A_ENABLED === 'true';
 
-const VERSION = '1.0.0';
+const VERSION = '1.2.0';
 const STARTED_AT = Date.now();
 
 // ---------------------------------------------------------------- data statis
@@ -68,7 +77,7 @@ function agentsStatus() {
 
 // ---------------------------------------------------------------- feed papan
 // Feed publik: GET {MCP_FEED_URL}, tanpa auth. Bentuk ASLI feed (dicek live):
-// { agents: [...19 agen, currentTask...], tasks: [{id,title,agentId,status,
+// { agents: [...20 agen, currentTask...], tasks: [{id,title,agentId,status,
 //   priority,updatedAt}], announcements: [{fromAgentId,text,createdAt}],
 //   activity: [...] }.
 // Catatan: agentId di feed memakai id server (mis. "desainer" = Salsa,
@@ -723,7 +732,14 @@ async function handleHandoff(ws, msg) {
   }
 }
 
-const server = http.createServer((req, res) => {
+// ---------------------------------------------------------------- A2A (Agent2Agent v1.0.1)
+// Handler A2A dibuat di main() setelah rules database dimuat (lihat bawah),
+// supaya kartu agen memakai rules terbaru (DB > rules.json). Jalur HTTP
+// JSON-RPC + SSE tambahan di samping WebSocket (port sama, tanpa proses
+// baru); aktif hanya bila A2A_ENABLED=true, bila mati endpoint A2A 404.
+let a2aHandler = null;
+
+const server = http.createServer(async (req, res) => {
   if (req.url === '/health' || req.url === '/health/') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
@@ -734,8 +750,15 @@ const server = http.createServer((req, res) => {
       clients: clients.size,
       brainMode: BRAIN_MODE,
       model: JEROUTER_MODEL,
+      a2aEnabled: A2A_ENABLED,
       uptimeSeconds: Math.floor((Date.now() - STARTED_AT) / 1000),
     }));
+    return;
+  }
+  // A2A: /.well-known/agent-card.json dan /a2a/* (lihat relay/a2a.js).
+  const urlPath = req.url.split('?')[0];
+  if (A2A_ENABLED && a2aHandler && (urlPath === '/.well-known/agent-card.json' || urlPath === '/a2a' || urlPath.startsWith('/a2a/'))) {
+    await a2aHandler(req, res);
     return;
   }
   res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -1034,8 +1057,21 @@ scheduleAutoChatRound(30000);
     Object.assign(RULES_BY_ID, dbRules);
     console.log(`[relay] Rules jobdesk dipakai dari database (${Object.keys(dbRules).length} agen).`);
   }
+  // A2A: handler dibuat di sini (setelah rules DB dimuat) — kartu agen
+  // memakai rules terbaru. Toggle tetap env A2A_ENABLED (default MATI).
+  a2aHandler = a2a.createSukiA2aHandler({
+    agents: AGENTS,
+    rulesById: RULES_BY_ID,
+    version: VERSION,
+    askBrain,
+    isStuck,
+    storeChat,
+    reportActivity,
+    db: relayDb,
+  });
   server.listen(PORT, () => {
     console.log(`[relay] suki-relay v${VERSION} jalan di port ${PORT} (brain=${BRAIN_MODE}, model=${JEROUTER_MODEL}, agen=${AGENTS.length})`);
+    console.log(`[relay] A2A (Agent2Agent v1.0.1): ${A2A_ENABLED ? 'AKTIF — endpoint /.well-known/agent-card.json dan /a2a/*' : 'MATI (default) — hidupkan dengan A2A_ENABLED=true'}.`);
     console.log(`[relay] Obrolan otomatis TERUS-MENERUS, jeda ${AUTO_CHAT_GAP_MS} ms antar ronde (default hidup; aplikasi bisa mematikan via auto_chat).`);
     console.log(`[relay] Rules jobdesk dimuat untuk ${Object.keys(RULES_BY_ID).length} agen (rules.json${relayDb.isEnabled() ? ' + database' : ''}).`);
     console.log(`[relay] Database permanen: ${relayDb.isEnabled() ? 'AKTIF (suki.db — riwayat, pin, rules, tugas)' : 'MATI — jalankan npm install di /opt/suki-relay'}.`);

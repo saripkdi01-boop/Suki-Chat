@@ -23,5 +23,5 @@ class AppContainer(context: Context) {
     val relayClient: RelayClient = RelayClient()
 
     val chatRepository: ChatRepository =
-        ChatRepository(appContext, agentStore, secureStore, relayClient)
+        ChatRepository(appContext, agentStore, secureStore, relayClient, relayStore)
 }

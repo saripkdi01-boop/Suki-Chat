@@ -19,7 +19,9 @@ class JerouterClient(private val baseUrl: String, private val apiKey: String) {
         .build()
 
     private val jsonType = "application/json; charset=utf-8".toMediaType()
-    private val root get() = baseUrl.trimEnd('/')
+    // PENTING: base URL TIDAK BOLEH berakhiran /v1 — endpoint di bawah
+    // menambahkan /v1/... sendiri (12 Des 2026: /v1 dobel -> HTTP 404).
+    private val root get() = baseUrl.trimEnd('/').removeSuffix("/v1")
 
     suspend fun listModels(): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {

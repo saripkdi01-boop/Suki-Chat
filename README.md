@@ -1,14 +1,14 @@
-# Suki Chat — Aplikasi Chat Mengambang 19 Agen Suki Office
+# Suki Chat — Aplikasi Chat Mengambang 20 Agen Suki Office
 
 Aplikasi Android penuh (Kotlin + Jetpack Compose) untuk HP OPPO A76:
-chat mengambang ala Messenger, grup agen, switch 19 agen, layar benchmark,
+chat mengambang ala Messenger, grup agen, switch 20 agen, layar benchmark,
 dan status papan Suki Office. Kode ditulis oleh **DeepSeek Unrestricted**
 lewat router Jerouter (Qwen Unrestricted sedang 503 saat build dimulai,
 lalu Wisa menyetujui DeepSeek sebagai pengganti).
 
 ## Yang penting — baca dulu (kejujuran arsitektur)
 
-1. **19 agen TIDAK bisa dichat live.** Papan Suki Office
+1. **20 agen TIDAK bisa dichat live.** Papan Suki Office
    (`https://mcp-kantor-suki.vercel.app/mcp`) bersifat **asinkron**:
    tugas, pengumuman, check-in. Aplikasi menampilkan status papan
    (layar **Papan**, hanya-baca, dari feed publik) dan meneruskan
@@ -16,18 +16,19 @@ lalu Wisa menyetujui DeepSeek sebagai pengganti).
    switch master hanya mengatur **status aktif lokal di aplikasi** —
    switch itu tidak menghidupkan server agen lain. Tulisan ini juga
    tampil di dalam aplikasi (banner di layar Chat & Agen).
-2. **Otak chat di aplikasi ini adalah model Jerouter yang kamu pilih
-   (default `deepseek-unrestricted`), BUKAN Muse Spark.** Tertulis di
+2. **Otak chat di aplikasi ini adalah model Dahono yang kamu pilih
+   (default `dahono/auto`), BUKAN Muse Spark.** Tertulis di
    layar Tentang aplikasi.
 3. **API key tidak pernah di-hardcode.** Saat pertama jalan, aplikasi
-   meminta Wisa menempel base URL + API key Jerouter di layar
+   meminta Wisa menempel base URL + API key Dahono di layar
    Pengaturan. Key disimpan di `EncryptedSharedPreferences`, sisanya
    (base URL, switch, model) di DataStore.
-4. **Tidak ada model GPT di router ini.** Jerouter saat ini menyediakan
-   40 model dan **nol** model OpenAI/GPT — GPT tidak bisa dipakai lewat
-   router ini. (DeepSeek mencatat Claude paling baik untuk menulis kode
-   Android, tetapi Claude juga tidak ada di router ini; DeepSeek
-   Unrestricted adalah model kode terbaik yang tersedia di sini.)
+4. **Otak default kini Dahono.** Gateway Dahono
+   (`https://gateway.dahono.com`) menyediakan 27 model; default
+   `dahono/auto` (termurah — obrolan hemat 90 menit ≈ Rp36/hari).
+   Jerouter tetap tersedia sebagai cadangan (ganti base URL + model di
+   Pengaturan). Catatan lama: kode aplikasi ini ditulis DeepSeek
+   Unrestricted lewat router Jerouter.
 
 ## Fitur
 
@@ -38,7 +39,7 @@ lalu Wisa menyetujui DeepSeek sebagai pengganti).
 - **Chat**: kirim perintah ke model via endpoint OpenAI-compatible
   yang dikonfigurasi; persona agen yang aktif disuntikkan ke system
   prompt; riwayat tersimpan lokal (maks. 100 pesan).
-- **Agen**: switch master "Hidupkan semua 19 agen" + switch per agen,
+- **Agen**: switch master "Hidupkan semua 20 agen" + switch per agen,
   filter per grup (Pimpinan, Desain, Operasional, Konten).
 - **Grup**: kartu grup yang bisa dibuka, berisi anggota + switch.
 - **Ukur (Benchmark)**: menguji endpoint chat yang dikonfigurasi
@@ -58,12 +59,11 @@ lalu Wisa menyetujui DeepSeek sebagai pengganti).
 
 ### Opsi A — GitHub Actions (direkomendasikan, tanpa SDK lokal)
 
-1. Buat repo baru (mis. `saripkdi01-boop/suki-chat`) dan push isi folder
-   ini ke branch `main`.
+1. Repo ini (`saripkdi01-boop/Suki-Chat`) — push ke branch `main`.
 2. Workflow `.github/workflows/android.yml` otomatis membangun APK
    debug dan mengunggahnya sebagai artifact `suki-chat-debug`.
 3. Unduh artifact, install APK di OPPO A76, buka Pengaturan di
-   aplikasi dan tempel base URL + API key Jerouter.
+   aplikasi dan tempel base URL + API key Dahono.
 
 ### Opsi B — Android Studio (PC/laptop)
 
@@ -93,7 +93,7 @@ app/src/main/java/id/sukioffice/chat/
 ├── SukiChatApp.kt             # Application + AppContainer + channel notifikasi
 ├── BootReceiver.kt            # hidupkan lagi bubble setelah reboot
 ├── data/
-│   ├── Agent.kt               # registry 19 agen + grup
+│   ├── Agent.kt               # registry 20 agen + grup
 │   ├── AgentStore.kt          # DataStore: switch, base URL, model, bubble
 │   ├── SecureStore.kt         # EncryptedSharedPreferences: API key
 │   ├── JerouterClient.kt      # OkHttp ke /v1/models & /v1/chat/completions
@@ -110,8 +110,20 @@ app/src/main/java/id/sukioffice/chat/
 
 ## Versi
 
-- v1.0.0 (2026-12-03) — rilis pertama, kode lengkap, belum pernah
-  di-compile (tidak ada SDK di VM). Verifikasi yang dilakukan:
-  pemeriksaan statis (struktur file, konsistensi simbol antar-file,
-  tidak ada secret hardcode). Build pertama harus lewat
-  GitHub Actions atau Android Studio; laporkan error compile apa pun.
+- v2.6.0 (2026-12-12) — A2A (Agent2Agent v1.0.1) sebagai jalur HTTP
+  JSON-RPC + SSE tambahan di samping WebSocket (relay v1.2.0, port 8787
+  yang sama; toggle `A2A_ENABLED` default MATI; klien Kotlin
+  `A2aClient.kt` + saklar "Pakai A2A (beta)" di Pengaturan Relay).
+  Perubahan v2.5.0 tetap utuh (Dahono/auto, Oyen agen ke-20, anti-/v1).
+- v2.5.0 (2026-12-12) — sinkronisasi ke live: otak default Dahono/auto
+  (`https://gateway.dahono.com`, tanpa akhiran /v1), Oyen agen ke-20
+  (Spesialis Video, Desain & Editing, dept Konten), jeda hemat obrolan
+  otomatis 90 menit + Mode Otomatis 30 menit, pelindung anti-/v1-dobel
+  di relay dan aplikasi. Rilis otomatis via GitHub Actions
+  (tag `debug-<run_number>`, APK debug sebagai artifact + release).
+- v2.4.0 (2026-12-03) — versionCode 7; perbaikan kompilasi
+  (`@OptIn` ExperimentalComposeUiApi / ExperimentalFoundationApi).
+  CI GitHub Actions hijau (run 47115047806).
+- v1.0.0 (2026-12-03) — rilis pertama, kode lengkap. Catatan awal
+  "belum pernah di-compile" sudah kedaluwarsa: CI membangun APK debug
+  tiap push ke `main` sejak 3 Des 2026.

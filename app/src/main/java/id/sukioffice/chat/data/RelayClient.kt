@@ -110,7 +110,7 @@ class RelayClient {
         return ws.send(payload)
     }
 
-    /** Kirim chat ke SEMUA 19 agen lewat relay (mode "Semua agen"). False bila socket belum terhubung. */
+    /** Kirim chat ke SEMUA 20 agen lewat relay (mode "Semua agen"). False bila socket belum terhubung. */
     fun sendChatAll(text: String, messageId: String): Boolean {
         val ws = socket ?: return false
         val payload = JSONObject()

@@ -163,7 +163,7 @@ fun AgentsScreen(container: AppContainer) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Hidupkan semua 19 agen",
+                            text = "Hidupkan semua 20 agen",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
@@ -185,7 +185,7 @@ fun AgentsScreen(container: AppContainer) {
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "$activeCount / 19 agen aktif di aplikasi" +
+                    text = "$activeCount / 20 agen aktif di aplikasi" +
                         (board?.let { " • $checkedInCount / ${it.agents.size} Masuk di papan" }.orEmpty()),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onPrimaryContainer

@@ -20,6 +20,7 @@ class AgentStore(private val context: Context) {
         val BASE_URL = stringPreferencesKey("base_url")
         val SELECTED_MODEL = stringPreferencesKey("selected_model")
         val CACHED_MODELS = stringPreferencesKey("cached_models")
+        val A2A_ENABLED = booleanPreferencesKey("a2a_enabled")
         fun agent(id: String) = booleanPreferencesKey("agent_${id}_enabled")
     }
 
@@ -29,6 +30,11 @@ class AgentStore(private val context: Context) {
     val bubbleEnabled: Flow<Boolean> = prefs.map { it[Keys.BUBBLE_ENABLED] ?: false }
     val baseUrl: Flow<String> = prefs.map { it[Keys.BASE_URL] ?: DEFAULT_BASE_URL }
     val selectedModel: Flow<String> = prefs.map { it[Keys.SELECTED_MODEL] ?: DEFAULT_MODEL }
+
+    // A2A (Agent2Agent v1.0.1, beta): bila hidup, chat dikirim lewat HTTP
+    // JSON-RPC + SSE ke /a2a/<agen> di relay. Default MATI — WebSocket
+    // tetap jalur utama. Relay juga harus A2A_ENABLED=true.
+    val a2aEnabled: Flow<Boolean> = prefs.map { it[Keys.A2A_ENABLED] ?: false }
 
     // Daftar model terakhir yang berhasil dimuat dari GET /v1/models.
     // Disimpan lokal supaya pemilih model tetap bisa dipakai offline;
@@ -52,6 +58,8 @@ class AgentStore(private val context: Context) {
 
     suspend fun setSelectedModel(v: String) = context.dataStore.edit { it[Keys.SELECTED_MODEL] = v }
 
+    suspend fun setA2aEnabled(v: Boolean) = context.dataStore.edit { it[Keys.A2A_ENABLED] = v }
+
     suspend fun setCachedModels(v: List<String>) =
         context.dataStore.edit { it[Keys.CACHED_MODELS] = v.joinToString("\n") }
 
@@ -63,7 +71,7 @@ class AgentStore(private val context: Context) {
     }
 
     companion object {
-        const val DEFAULT_BASE_URL = "https://je.jerouter.web.id"
-        const val DEFAULT_MODEL = "deepseek-unrestricted"
+        const val DEFAULT_BASE_URL = "https://gateway.dahono.com"
+        const val DEFAULT_MODEL = "dahono/auto"
     }
 }
