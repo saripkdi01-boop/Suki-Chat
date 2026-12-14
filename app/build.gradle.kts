@@ -14,8 +14,8 @@ android {
         applicationId = "id.sukioffice.chat"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "2.7.0"
+        versionCode = 11
+        versionName = "2.7.1"
     }
 
     buildTypes {
@@ -64,4 +64,6 @@ dependencies {
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    testImplementation("junit:junit:4.13.2")
 }

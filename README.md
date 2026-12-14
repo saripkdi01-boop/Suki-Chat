@@ -110,6 +110,14 @@ app/src/main/java/id/sukioffice/chat/
 
 ## Versi
 
+- v2.7.1 (2026-12-15) — perbaikan force close saat memilih mode
+  "Satu agen": menu pemilih agen tidak lagi membungkus item dengan
+  `Column(verticalScroll)` di dalam `DropdownMenu` Material3 (scroll
+  bersarang itu diukur dengan tinggi tak hingga dan melempar
+  `IllegalStateException`, aplikasi tertutup). Item kini langsung di
+  dalam menu, yang menggulir daftar 20 agen sendiri. Sekalian:
+  kegagalan kirim pesan ditangkap dan ditampilkan sebagai toast,
+  tidak menutup aplikasi.
 - v2.7.0 (2026-12-12) — Rilis final A2A (relay v1.3.0): auth antar agen
   (header `X-A2A-Key` dari env `A2A_API_KEY`, constant-time, key tidak
   pernah di-log; card mendeklarasikan `securitySchemes`); dedupe
