@@ -23,11 +23,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -90,6 +88,7 @@ import id.sukioffice.chat.data.ChatMessage
 import id.sukioffice.chat.data.TtsHelper
 import id.sukioffice.chat.data.VoiceHelper
 import id.sukioffice.chat.ui.components.AutoModeBanner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -158,6 +157,16 @@ fun ChatScreen(container: AppContainer) {
                     ChatMode.ALL -> container.chatRepository.sendAll(clean)
                     else -> container.chatRepository.send(clean, selectedAgentId)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Kegagalan kirim (mis. DataStore/socket) tidak boleh
+                // menutup aplikasi; tampilkan saja sebagai toast.
+                Toast.makeText(
+                    context,
+                    "Gagal mengirim: ${e.message ?: e.javaClass.simpleName}",
+                    Toast.LENGTH_SHORT
+                ).show()
             } finally {
                 sending = false
             }
@@ -581,25 +590,28 @@ fun ChatScreen(container: AppContainer) {
                         }
                     )
                 }
+                // JANGAN bungkus item dengan Column(verticalScroll) di sini:
+                // DropdownMenu Material3 sudah menggulir isinya sendiri,
+                // jadi scroll bersarang di dalamnya diukur dengan tinggi
+                // tak hingga dan melempar IllegalStateException
+                // ("Vertically scrollable component was measured with an
+                // infinity maximum height constraints") — aplikasi force
+                // close begitu pengguna memilih mode "Satu agen"
+                // (dilaporkan Piras 2026-12-15). Item langsung saja;
+                // menu yang menggulir daftar 20 agen ini.
                 DropdownMenu(
                     expanded = agentMenuExpanded,
                     onDismissRequest = { agentMenuExpanded = false }
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .verticalScroll(rememberScrollState())
-                            .heightIn(max = 420.dp)
-                    ) {
-                        AgentRegistry.agents.forEach { agent ->
-                            DropdownMenuItem(
-                                text = { Text("${agent.name} — ${agent.role}") },
-                                onClick = {
-                                    selectedAgentId = agent.id
-                                    chatMode = ChatMode.SINGLE
-                                    agentMenuExpanded = false
-                                }
-                            )
-                        }
+                    AgentRegistry.agents.forEach { agent ->
+                        DropdownMenuItem(
+                            text = { Text("${agent.name} — ${agent.role}") },
+                            onClick = {
+                                selectedAgentId = agent.id
+                                chatMode = ChatMode.SINGLE
+                                agentMenuExpanded = false
+                            }
+                        )
                     }
                 }
             }
