@@ -39,7 +39,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun SettingsScreen(
     container: AppContainer,
-    onRequestOverlayPermission: () -> Unit
+    onRequestOverlayPermission: () -> Unit,
+    onLogout: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -69,6 +70,18 @@ fun SettingsScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        Text("Akun Owner", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Masuk sebagai ${container.ownerStore.ownerName} (pengendali agen). " +
+                "Login PIN lokal perangkat, bukan akun server.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Button(onClick = {
+            container.ownerStore.logout()
+            onLogout()
+        }) { Text("Keluar (logout)") }
+
         Text("Koneksi Dahono", style = MaterialTheme.typography.titleMedium)
 
         OutlinedTextField(

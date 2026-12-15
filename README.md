@@ -110,6 +110,19 @@ app/src/main/java/id/sukioffice/chat/
 
 ## Versi
 
+- v2.8.0 (2026-12-15) — akun Owner + identitas penyedia per agen +
+  Ujian Agen. Login Owner adalah kunci PIN lokal perangkat (hash di
+  penyimpanan terenkripsi, sesi bertahan sampai logout), BUKAN akun
+  server; relay menerima label pengirim Owner (perubahan relay di
+  repo, deploy menunggu persetujuan terpisah, A2A tetap OFF). Tiap
+  agen punya identitas penyedia (Muse/Manus/Lainnya) + label akun +
+  status terhubung/manual di layar Agen; aplikasi tidak pernah
+  meminta/menyimpan kata sandi penyedia, dan untuk Manus membuka
+  halaman login resminya. Tab Ujian: 100 soal (50 pilihan ganda A-E
+  gaya polling, 50 isian detail; bagian A masih generik lintas
+  bidang), sesi per agen/semua agen, kirim batch 10 soal lewat chat,
+  jawaban terekam lokal, ekspor teks/JSON untuk dinilai oyen + Iqraa.
+
 - v2.7.1 (2026-12-15) — perbaikan force close saat memilih mode
   "Satu agen": menu pemilih agen tidak lagi membungkus item dengan
   `Column(verticalScroll)` di dalam `DropdownMenu` Material3 (scroll

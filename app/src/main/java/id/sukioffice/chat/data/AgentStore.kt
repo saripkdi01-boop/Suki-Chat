@@ -22,7 +22,39 @@ class AgentStore(private val context: Context) {
         val CACHED_MODELS = stringPreferencesKey("cached_models")
         val A2A_ENABLED = booleanPreferencesKey("a2a_enabled")
         fun agent(id: String) = booleanPreferencesKey("agent_${id}_enabled")
+        fun provider(id: String) = stringPreferencesKey("agent_${id}_provider")
+        fun providerAccount(id: String) = stringPreferencesKey("agent_${id}_provider_account")
+        fun providerConnected(id: String) = booleanPreferencesKey("agent_${id}_provider_connected")
     }
+
+    /**
+     * Identitas akun penyedia per agen: penyedia (Muse/Manus/Lainnya),
+     * label akun penyedia (mis. email/nama akun, BUKAN kata sandi), dan
+     * status terhubung menurut catatan Owner. Kata sandi penyedia tidak
+     * pernah diminta atau disimpan aplikasi.
+     */
+    data class ProviderIdentity(
+        val provider: String,
+        val accountLabel: String,
+        val connected: Boolean
+    )
+
+    val providerIdentities: Flow<Map<String, ProviderIdentity>> = prefs.map { p ->
+        AgentRegistry.agents.associate { agent ->
+            agent.id to ProviderIdentity(
+                provider = p[Keys.provider(agent.id)] ?: agent.provider,
+                accountLabel = p[Keys.providerAccount(agent.id)] ?: "",
+                connected = p[Keys.providerConnected(agent.id)] ?: (agent.provider == Providers.MUSE)
+            )
+        }
+    }
+
+    suspend fun setProviderIdentity(id: String, identity: ProviderIdentity) =
+        context.dataStore.edit { p ->
+            p[Keys.provider(id)] = identity.provider
+            p[Keys.providerAccount(id)] = identity.accountLabel.trim()
+            p[Keys.providerConnected(id)] = identity.connected
+        }
 
     private val prefs: Flow<Preferences> get() = context.dataStore.data
 

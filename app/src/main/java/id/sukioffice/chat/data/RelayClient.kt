@@ -74,6 +74,9 @@ class RelayClient {
     private val _incomingHistory = MutableSharedFlow<List<ChatMessage>>(extraBufferCapacity = 4)
     val incomingHistory: SharedFlow<List<ChatMessage>> = _incomingHistory.asSharedFlow()
 
+    /** Nama Owner pengendali, dikirim sebagai label pengirim ke relay. */
+    var senderNameProvider: () -> String = { "Owner" }
+
     private var socket: WebSocket? = null
     private var url: String = ""
     private var reconnectAttempts = 0
@@ -106,6 +109,8 @@ class RelayClient {
             .put("agentId", agentId)
             .put("text", text)
             .put("messageId", messageId)
+            .put("senderRole", "owner")
+            .put("senderName", senderNameProvider())
             .toString()
         return ws.send(payload)
     }
@@ -117,6 +122,8 @@ class RelayClient {
             .put("type", "chat_all")
             .put("text", text)
             .put("messageId", messageId)
+            .put("senderRole", "owner")
+            .put("senderName", senderNameProvider())
             .toString()
         return ws.send(payload)
     }
@@ -180,7 +187,12 @@ class RelayClient {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 reconnectAttempts = 0
                 _state.value = RelayState.Connected
-                webSocket.send(JSONObject().put("type", "hello").put("role", "app").toString())
+                webSocket.send(
+                    JSONObject().put("type", "hello").put("role", "app")
+                        .put("senderRole", "owner")
+                        .put("senderName", senderNameProvider())
+                        .toString()
+                )
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
