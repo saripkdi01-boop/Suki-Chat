@@ -6,8 +6,38 @@ data class Agent(
     val role: String,
     val color: Long,
     val persona: String,
-    val group: String
+    val group: String,
+    // Penyedia AI agen ini. Roster sekarang semua instance Muse;
+    // agen Manus/lainnya didaftarkan lewat layar Agen (identitas akun
+    // penyedia disimpan lokal, kata sandi penyedia TIDAK pernah disimpan).
+    val provider: String = Providers.MUSE
 )
+
+/** Penyedia AI yang dikenal aplikasi. */
+object Providers {
+    const val MUSE = "Muse"
+    const val MANUS = "Manus"
+    const val OTHER = "Lainnya"
+    val all = listOf(MUSE, MANUS, OTHER)
+
+    /**
+     * Halaman login resmi penyedia yang boleh dibuka aplikasi.
+     * Null = tidak ada halaman yang kami arahkan; hubungkan manual
+     * di layanan resminya. Aplikasi tidak pernah meminta kata sandi.
+     */
+    fun loginUrl(provider: String): String? = when (provider) {
+        MANUS -> "https://manus.im/app"
+        else -> null
+    }
+
+    /** Status integrasi jujur per penyedia, ditampilkan di UI. */
+    fun integrationNote(provider: String): String = when (provider) {
+        MUSE -> "Terhubung lewat relay Suki Office."
+        MANUS -> "Belum ada integrasi API resmi di aplikasi; agen dicatat manual, " +
+            "login di halaman resmi Manus, jawaban ujian dicatat di aplikasi ini."
+        else -> "Dicatat manual; belum ada integrasi API resmi di aplikasi."
+    }
+}
 
 object AgentRegistry {
 

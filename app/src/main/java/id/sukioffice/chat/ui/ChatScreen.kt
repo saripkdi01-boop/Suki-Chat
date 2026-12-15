@@ -109,6 +109,7 @@ fun ChatScreen(container: AppContainer) {
     var input by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var selectedAgentId by remember { mutableStateOf("mario") }
+    val providerIdentities by container.agentStore.providerIdentities.collectAsState(initial = emptyMap())
     val selectedAgent = AgentRegistry.agents.find { it.id == selectedAgentId }
         ?: AgentRegistry.agents.first { it.id == "mario" }
     // Mode chat aktif; default Ronde otomatis (feed obrolan seperti v2.2).
@@ -605,7 +606,7 @@ fun ChatScreen(container: AppContainer) {
                 ) {
                     AgentRegistry.agents.forEach { agent ->
                         DropdownMenuItem(
-                            text = { Text("${agent.name} — ${agent.role}") },
+                            text = { Text("${agent.name} — ${agent.role} • ${providerIdentities[agent.id]?.provider ?: agent.provider}") },
                             onClick = {
                                 selectedAgentId = agent.id
                                 chatMode = ChatMode.SINGLE

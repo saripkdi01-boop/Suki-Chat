@@ -630,7 +630,7 @@ async function handleChat(ws, msg) {
   }
   const messageId = String(msg.messageId || `m-${Date.now()}`);
   send(ws, { type: 'agent_typing', agentId: agent.id });
-  storeChat({ messageId: `${messageId}-user`, agentId: agent.id, role: 'user', senderName: 'Owner', text, time: Date.now() });
+  storeChat({ messageId: `${messageId}-user`, agentId: agent.id, role: 'user', senderName: String(msg.senderName || ws.senderName || 'Owner').slice(0, 64), text, time: Date.now() });
   try {
     // Streaming: potongan jawaban diteruskan ke aplikasi selagi model
     // mengetik (agent_message_chunk), balasan penuh tetap dikirim akhir
@@ -673,7 +673,7 @@ async function handleChatAll(ws, msg) {
   const reqKey = requestId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'req';
   // Simpan pesan owner ke riwayat permanen (seperti handleChat) — tanpa
   // ini, riwayat relay kehilangan konteks "Semua agen" menjawab apa.
-  storeChat({ messageId: `chatall-${reqKey}-user`, agentId: '', role: 'user', senderName: 'Owner', text, time: Date.now() });
+  storeChat({ messageId: `chatall-${reqKey}-user`, agentId: '', role: 'user', senderName: String(msg.senderName || ws.senderName || 'Owner').slice(0, 64), text, time: Date.now() });
   let answered = 0;
   let failed = 0;
   let index = 0;
@@ -787,6 +787,11 @@ wss.on('connection', (ws) => {
     }
     switch (msg.type) {
       case 'hello':
+        // Identitas pengirim dari aplikasi Owner (label, belum autentikasi
+        // server — verifikasi sungguhan menunggu keputusan deploy terpisah).
+        ws.senderRole = String(msg.senderRole || '').slice(0, 32);
+        ws.senderName = String(msg.senderName || '').slice(0, 64);
+        if (ws.senderName) console.log(`[relay] hello dari ${ws.senderRole || 'app'}: ${ws.senderName}`);
         send(ws, agentsStatus());
         // Pin permanen dari database — aplikasi menggabungkan dengan
         // pin lokalnya (relay menang bila ada).
